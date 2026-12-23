@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { Users, Truck, Plus, Search, DollarSign, Building2 } from 'lucide-react';
 import { PageHeader, Button, Input } from '@/presentation/components/ui';
 import { CustomerWithMetrics, SupplierWithMetrics } from '@/core/domain/contacts/types';
-import { SupabaseContactRepository } from '@/core/infrastructure/repositories/SupabaseContactRepository';
+import { SqliteContactRepository } from '@/core/infrastructure/repositories';
 import { GetContactsUseCase } from '@/core/application/use-cases/contacts/GetContactsUseCase';
 import { CreateCustomerUseCase, CreateCustomerDTO } from '@/core/application/use-cases/contacts/CreateCustomerUseCase';
 import { CreateSupplierUseCase, CreateSupplierDTO } from '@/core/application/use-cases/contacts/CreateSupplierUseCase';
@@ -33,7 +33,7 @@ export function ContactsPage() {
   const [statementSupplier, setStatementSupplier] = useState<SupplierWithMetrics | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
 
-  const contactRepo = useMemo(() => new SupabaseContactRepository(), []);
+  const contactRepo = useMemo(() => new SqliteContactRepository(), []);
   const getContactsUseCase = useMemo(() => new GetContactsUseCase(contactRepo), [contactRepo]);
   const createCustomerUseCase = useMemo(() => new CreateCustomerUseCase(contactRepo), [contactRepo]);
   const createSupplierUseCase = useMemo(() => new CreateSupplierUseCase(contactRepo), [contactRepo]);

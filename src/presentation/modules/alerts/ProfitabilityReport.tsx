@@ -9,7 +9,7 @@ import {
   Loader2,
   Calendar,
 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 interface ProductProfitMetrics {
   productId: string;
@@ -48,36 +48,26 @@ export function ProfitabilityReport({ companyId }: ProfitabilityReportProps) {
     async function loadProfitability() {
       setLoading(true);
       try {
-        const supabase = createClient();
+        const db = await getDb();
 
         // Obtener todas las ventas y sus ítems con costo histórico
-        const { data: salesData, error: salesErr } = await supabase
-          .from('sales')
-          .select(`
-            id,
-            total_amount,
-            total_cost,
-            created_at,
-            items:sale_items(
-              product_id,
-              quantity,
-              unit_price,
-              historical_cost_price,
-              subtotal,
-              product:products(name, category:categories(name))
-            )
-          `)
-          .eq('company_id', companyId);
-
-        if (salesErr || !salesData) {
-          throw new Error(salesErr?.message || 'Error al obtener ventas');
-        }
+        const rows = await db.select<any[]>(
+          `SELECT s.id as sale_id, s.created_at as sale_created_at,
+                  si.product_id, si.quantity, si.unit_price, si.historical_cost_price, si.subtotal,
+                  p.name as product_name, c.name as category_name
+           FROM sale_items si
+           INNER JOIN sales s ON s.id = si.sale_id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN categories c ON c.id = p.category_id
+           WHERE s.company_id = ?`,
+          [companyId]
+        );
 
         // Filtrar por rango de tiempo si aplica
         const now = new Date();
-        const filteredSales = salesData.filter((s: any) => {
+        const filteredRows = (rows || []).filter((r: any) => {
           if (timeFilter === 'ALL') return true;
-          const saleDate = new Date(s.created_at);
+          const saleDate = new Date(r.sale_created_at);
           const diffDays = (now.getTime() - saleDate.getTime()) / (1000 * 3600 * 24);
           if (timeFilter === '7DAYS') return diffDays <= 7;
           if (timeFilter === '30DAYS') return diffDays <= 30;
@@ -87,36 +77,34 @@ export function ProfitabilityReport({ companyId }: ProfitabilityReportProps) {
         // Agrupar por producto
         const prodMap = new Map<string, ProductProfitMetrics>();
 
-        filteredSales.forEach((sale: any) => {
-          (sale.items || []).forEach((item: any) => {
-            const pId = item.product_id;
-            const pName = item.product?.name || 'Producto Desconocido';
-            const catName = item.product?.category?.name || 'General';
-            const qty = Number(item.quantity || 0);
-            const revenue = Number(item.subtotal || item.unit_price * qty || 0);
-            const cost = Number(item.historical_cost_price || 0) * qty;
+        filteredRows.forEach((item: any) => {
+          const pId = item.product_id;
+          const pName = item.product_name || 'Producto Desconocido';
+          const catName = item.category_name || 'General';
+          const qty = Number(item.quantity || 0);
+          const revenue = Number(item.subtotal || item.unit_price * qty || 0);
+          const cost = Number(item.historical_cost_price || 0) * qty;
 
-            if (!prodMap.has(pId)) {
-              prodMap.set(pId, {
-                productId: pId,
-                name: pName,
-                category: catName,
-                unitsSold: 0,
-                totalRevenue: 0,
-                totalCost: 0,
-                grossProfit: 0,
-                marginPercentage: 0,
-              });
-            }
+          if (!prodMap.has(pId)) {
+            prodMap.set(pId, {
+              productId: pId,
+              name: pName,
+              category: catName,
+              unitsSold: 0,
+              totalRevenue: 0,
+              totalCost: 0,
+              grossProfit: 0,
+              marginPercentage: 0,
+            });
+          }
 
-            const current = prodMap.get(pId)!;
-            current.unitsSold += qty;
-            current.totalRevenue += revenue;
-            current.totalCost += cost;
-            current.grossProfit = current.totalRevenue - current.totalCost;
-            current.marginPercentage =
-              current.totalRevenue > 0 ? (current.grossProfit / current.totalRevenue) * 100 : 0;
-          });
+          const current = prodMap.get(pId)!;
+          current.unitsSold += qty;
+          current.totalRevenue += revenue;
+          current.totalCost += cost;
+          current.grossProfit = current.totalRevenue - current.totalCost;
+          current.marginPercentage =
+            current.totalRevenue > 0 ? (current.grossProfit / current.totalRevenue) * 100 : 0;
         });
 
         if (isMounted) {

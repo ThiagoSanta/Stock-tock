@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Layers, Plus, Trash2, AlertTriangle, ChevronDown, Calendar } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
-import { getCompanyContext } from '@/utils/supabase/companyContext';
+import { getDb, uuid, now } from '@/utils/db/database';
+import { getCompanyContext } from '@/utils/db/companyContext';
 
 interface StockLot {
   id: string;
@@ -72,8 +72,6 @@ export function LotManagementModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const supabase = useMemo(() => createClient(), []);
-
   const loadLots = async () => {
     setLoading(true);
     try {
@@ -82,27 +80,35 @@ export function LotManagementModal({
       setCompanyId(ctx.companyId);
       setDefaultWarehouseId(ctx.defaultWarehouseId);
 
-      const [lotsRes, whRes] = await Promise.all([
-        supabase
-          .from('stock_lots')
-          .select('*, warehouses(name)')
-          .eq('company_id', ctx.companyId)
-          .eq('product_id', productId)
-          .order('expiry_date', { ascending: true }),
-        supabase
-          .from('warehouses')
-          .select('id, name')
-          .eq('company_id', ctx.companyId)
-          .eq('active', true),
+      const db = await getDb();
+      const [lotsRows, whRows] = await Promise.all([
+        db.select<any[]>(
+          `SELECT sl.*, w.name as warehouse_name
+           FROM stock_lots sl
+           LEFT JOIN warehouses w ON w.id = sl.warehouse_id
+           WHERE sl.company_id = ? AND sl.product_id = ?
+           ORDER BY sl.expiry_date ASC NULLS LAST`,
+          [ctx.companyId, productId]
+        ),
+        db.select<any[]>(
+          'SELECT id, name FROM warehouses WHERE company_id = ? AND active = 1 ORDER BY name ASC',
+          [ctx.companyId]
+        ),
       ]);
 
-      if (lotsRes.data) {
-        setLots(lotsRes.data.map((l: any) => ({
-          ...l,
-          warehouse_name: l.warehouses?.name ?? '—',
-        })));
-      }
-      if (whRes.data) setWarehouses(whRes.data);
+      setLots((lotsRows || []).map((l: any) => ({
+        id: l.id,
+        lot_number: l.lot_number,
+        expiry_date: l.expiry_date ?? null,
+        initial_quantity: Number(l.initial_quantity || 0),
+        current_quantity: Number(l.current_quantity || 0),
+        unit_cost: Number(l.unit_cost || 0),
+        notes: l.notes ?? null,
+        created_at: l.created_at,
+        warehouse_id: l.warehouse_id,
+        warehouse_name: l.warehouse_name ?? '—',
+      })));
+      setWarehouses(whRows || []);
       setForm((f) => ({ ...f, warehouse_id: ctx.defaultWarehouseId }));
     } finally {
       setLoading(false);
@@ -122,18 +128,24 @@ export function LotManagementModal({
 
     setSaving(true);
     try {
-      const { error: err } = await supabase.from('stock_lots').insert({
-        company_id: companyId,
-        warehouse_id: form.warehouse_id,
-        product_id: productId,
-        lot_number: form.lot_number.trim().toUpperCase(),
-        expiry_date: form.expiry_date || null,
-        initial_quantity: parseFloat(form.initial_quantity),
-        current_quantity: parseFloat(form.initial_quantity),
-        unit_cost: parseFloat(form.unit_cost) || 0,
-        notes: form.notes.trim() || null,
-      });
-      if (err) throw err;
+      const db = await getDb();
+      await db.execute(
+        `INSERT INTO stock_lots (id, company_id, warehouse_id, product_id, lot_number, expiry_date, initial_quantity, current_quantity, unit_cost, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uuid(),
+          companyId,
+          form.warehouse_id,
+          productId,
+          form.lot_number.trim().toUpperCase(),
+          form.expiry_date || null,
+          parseFloat(form.initial_quantity),
+          parseFloat(form.initial_quantity),
+          parseFloat(form.unit_cost) || 0,
+          form.notes.trim() || null,
+          now(),
+        ]
+      );
       setForm({ lot_number: '', expiry_date: '', initial_quantity: '', unit_cost: '', warehouse_id: defaultWarehouseId, notes: '' });
       setShowForm(false);
       await loadLots();
@@ -146,7 +158,8 @@ export function LotManagementModal({
 
   const handleDeleteLot = async (lotId: string) => {
     if (!confirm('¿Eliminar este lote? Esta acción no se puede deshacer.')) return;
-    await supabase.from('stock_lots').delete().eq('id', lotId);
+    const db = await getDb();
+    await db.execute('DELETE FROM stock_lots WHERE id = ?', [lotId]);
     await loadLots();
   };
 

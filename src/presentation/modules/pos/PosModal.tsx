@@ -26,7 +26,7 @@ import { ProductWithStock } from '@/core/application/ports/IProductRepository';
 import { PaymentMethod, Sale } from '@/core/domain/sales/types';
 import { SaleA4InvoiceModal } from '@/presentation/modules/sales/SaleA4InvoiceModal';
 import { QuoteA4Modal, QuoteData } from '@/presentation/modules/orders/QuoteA4Modal';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid } from '@/utils/db/database';
 import { useUserRole } from '@/utils/security/UserRoleContext';
 import { AuditService } from '@/core/application/services/AuditService';
 
@@ -166,26 +166,23 @@ export function PosModal({
 
     const fetchCustomers = async () => {
       try {
-        const supabase = createClient();
-        const { data: custs } = await supabase
-          .from('customers')
-          .select('id, name, credit_limit, price_list')
-          .eq('company_id', companyId)
-          .eq('active', true)
-          .order('name');
+        const db = await getDb();
+        const custs = await db.select<any[]>(
+          'SELECT id, name, credit_limit, price_list FROM customers WHERE company_id = ? AND active = 1 ORDER BY name ASC',
+          [companyId]
+        );
 
         if (custs) {
-          const { data: salesData } = await supabase
-            .from('sales')
-            .select('customer_id, total_amount')
-            .eq('company_id', companyId)
-            .eq('payment_method', 'CUENTA_CORRIENTE')
-            .not('customer_id', 'is', null);
+          const salesData = await db.select<any[]>(
+            `SELECT customer_id, total_amount FROM sales
+             WHERE company_id = ? AND payment_method = 'CUENTA_CORRIENTE' AND customer_id IS NOT NULL`,
+            [companyId]
+          );
 
-          const { data: payData } = await supabase
-            .from('customer_payments')
-            .select('customer_id, amount')
-            .eq('company_id', companyId);
+          const payData = await db.select<any[]>(
+            'SELECT customer_id, amount FROM customer_payments WHERE company_id = ?',
+            [companyId]
+          );
 
           const debtMap = new Map<string, number>();
           (salesData || []).forEach((s: any) => {
@@ -460,15 +457,31 @@ export function PosModal({
     // Guardar también en tabla orders como PRESUPUESTO si companyId está disponible
     try {
       if (companyId) {
-        const supabase = createClient();
-        await supabase.from('orders').insert({
-          company_id: companyId,
-          warehouse_id: defaultWarehouseId || '00000000-0000-0000-0000-000000000000',
-          order_number: quoteNumber,
-          status: 'PRESUPUESTO',
-          total_amount: finalTotalAmount,
-          notes: `Presupuesto emitido a ${customerName}. Validez 15 días. ${saleNotes}`,
-        });
+        const db = await getDb();
+        let whId = defaultWarehouseId;
+        if (!whId) {
+          const whRows = await db.select<any[]>(
+            'SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1',
+            [companyId]
+          );
+          whId = whRows[0]?.id;
+        }
+        if (whId) {
+          await db.execute(
+            `INSERT INTO orders (id, company_id, warehouse_id, order_number, customer_id, customer_name, status, total_amount, notes)
+             VALUES (?, ?, ?, ?, ?, ?, 'PRESUPUESTO', ?, ?)`,
+            [
+              uuid(),
+              companyId,
+              whId,
+              quoteNumber,
+              selectedCustomerId || null,
+              customerName.trim() || 'Consumidor Final',
+              finalTotalAmount,
+              `Presupuesto emitido a ${customerName}. Validez 15 días. ${saleNotes}`,
+            ]
+          );
+        }
       }
     } catch (err) {
       console.warn('Presupuesto no persistido en orders:', err);

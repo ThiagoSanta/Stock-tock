@@ -2,9 +2,12 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { Package } from 'lucide-react';
 import { PageHeader } from '@/presentation/components/ui';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
-import { SupabaseProductRepository } from '@/core/infrastructure/repositories/SupabaseProductRepository';
+import { SqliteProductRepository } from '@/core/infrastructure/repositories';
 import { CreateProductUseCase } from '@/core/application/use-cases/catalog/CreateProductUseCase';
+import { UpdateProductUseCase } from '@/core/application/use-cases/catalog/UpdateProductUseCase';
 import { GetProductsWithStockUseCase } from '@/core/application/use-cases/catalog/GetProductsWithStockUseCase';
+import { AuditService } from '@/core/application/services/AuditService';
+import { useUserRole } from '@/utils/security/UserRoleContext';
 import { ProductFilters } from '@/presentation/modules/catalog/ProductFilters';
 import { ProductTable } from '@/presentation/modules/catalog/ProductTable';
 import { ProductModal } from '@/presentation/modules/catalog/ProductModal';
@@ -23,6 +26,7 @@ export function ProductsPage() {
   const [defaultWarehouseId, setDefaultWarehouseId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<ProductWithStock | null>(null);
   const [isPriceListOpen, setIsPriceListOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [isLabelsOpen, setIsLabelsOpen] = useState(false);
@@ -32,9 +36,11 @@ export function ProductsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [stockFilter, setStockFilter] = useState<'ALL' | 'NORMAL' | 'LOW' | 'OUT'>('ALL');
 
-  const repo = useMemo(() => new SupabaseProductRepository(), []);
+  const { currentUser } = useUserRole();
+  const repo = useMemo(() => new SqliteProductRepository(), []);
   const getProductsUseCase = useMemo(() => new GetProductsWithStockUseCase(repo), [repo]);
   const createProductUseCase = useMemo(() => new CreateProductUseCase(repo), [repo]);
+  const updateProductUseCase = useMemo(() => new UpdateProductUseCase(repo), [repo]);
 
   const loadData = async () => {
     setLoading(true);
@@ -58,14 +64,45 @@ export function ProductsPage() {
     loadData();
   }, [getProductsUseCase]);
 
-  const handleCreateProduct = async (
+  const handleSaveProduct = async (
     formData: Parameters<typeof createProductUseCase.execute>[0]
   ) => {
     if (!companyId) throw new Error('No se encontró empresa activa.');
-    await createProductUseCase.execute({
-      ...formData,
-      companyId,
-    });
+
+    if (editingProduct) {
+      await updateProductUseCase.execute(editingProduct.id, {
+        name: formData.name,
+        sku: formData.sku,
+        barcode: formData.barcode,
+        unitOfMeasure: formData.unitOfMeasure,
+        costPrice: formData.costPrice,
+        salePrice: formData.salePrice,
+        wholesalePrice: formData.wholesalePrice,
+        specialPrice: formData.specialPrice,
+        minStockAlert: formData.minStockAlert,
+        storageLocation: formData.storageLocation,
+      });
+
+      const priceChanged = editingProduct.salePrice !== formData.salePrice;
+      AuditService.logAction({
+        companyId,
+        userName: currentUser.name,
+        userRole: currentUser.role,
+        module: 'CATALOGO',
+        action: 'EDICION_PRODUCTO',
+        entityId: editingProduct.id,
+        entityName: formData.name,
+        details: priceChanged
+          ? `Precio venta actualizado: $${editingProduct.salePrice.toFixed(2)} → $${formData.salePrice.toFixed(2)}`
+          : `Producto actualizado (SKU: ${formData.sku})`,
+      }).catch(() => {});
+    } else {
+      await createProductUseCase.execute({
+        ...formData,
+        companyId,
+      });
+    }
+
     await loadData();
   };
 
@@ -103,7 +140,10 @@ export function ProductsPage() {
         onSearchChange={setSearchTerm}
         stockFilter={stockFilter}
         onFilterChange={setStockFilter}
-        onOpenCreateModal={() => setIsModalOpen(true)}
+        onOpenCreateModal={() => {
+          setEditingProduct(null);
+          setIsModalOpen(true);
+        }}
         onOpenPriceList={() => setIsPriceListOpen(true)}
         onOpenImportModal={() => setIsImportOpen(true)}
         onOpenLabels={() => setIsLabelsOpen(true)}
@@ -116,13 +156,21 @@ export function ProductsPage() {
         products={filteredProducts}
         loading={loading}
         onOpenLots={(prod) => setSelectedProductForLots(prod)}
+        onEditProduct={(prod) => {
+          setEditingProduct(prod);
+          setIsModalOpen(true);
+        }}
       />
 
-      {/* Modal de Alta de Producto */}
+      {/* Modal de Alta / Edición de Producto */}
       <ProductModal
         isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        onSave={handleCreateProduct as any}
+        onClose={() => {
+          setIsModalOpen(false);
+          setEditingProduct(null);
+        }}
+        onSave={handleSaveProduct as any}
+        productToEdit={editingProduct}
       />
 
       {/* Modal de Lista de Precios A4 */}

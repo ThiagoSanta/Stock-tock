@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { Receipt, DollarSign, TrendingUp, ShoppingBag, Search, Calculator, ArrowDownRight, Clock } from 'lucide-react';
 import { PageHeader, Button, Badge, Input } from '@/presentation/components/ui';
 import { SaleWithDetails } from '@/core/application/ports/ISaleRepository';
-import { SupabaseSaleRepository } from '@/core/infrastructure/repositories/SupabaseSaleRepository';
+import { SqliteSaleRepository } from '@/core/infrastructure/repositories';
 import { GetSalesHistoryUseCase } from '@/core/application/use-cases/sales/GetSalesHistoryUseCase';
 import { SalesTable } from '@/presentation/modules/sales/SalesTable';
 import { SaleA4InvoiceModal } from '@/presentation/modules/sales/SaleA4InvoiceModal';
@@ -12,7 +12,7 @@ import { CashMovementModal } from '@/presentation/modules/sales/CashMovementModa
 import { SaleReturnModal } from '@/presentation/modules/sales/SaleReturnModal';
 import { MetricCard } from '@/presentation/components/MetricCard';
 import { getCompanyContext } from '@/utils/supabase/companyContext';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 export function SalesPage() {
   const [sales, setSales] = useState<SaleWithDetails[]>([]);
@@ -28,7 +28,7 @@ export function SalesPage() {
   const [originFilter, setOriginFilter] = useState<'ALL' | 'VENTA_DIRECTA_MOSTRADOR' | 'PEDIDO_DESPACHADO'>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
 
-  const saleRepo = useMemo(() => new SupabaseSaleRepository(), []);
+  const saleRepo = useMemo(() => new SqliteSaleRepository(), []);
   const getSalesUseCase = useMemo(() => new GetSalesHistoryUseCase(saleRepo), [saleRepo]);
 
   const loadData = async () => {
@@ -46,17 +46,14 @@ export function SalesPage() {
         setSales(salesList);
 
         // Consultar si hay turno abierto actualmente
-        const supabase = createClient();
-        const { data: shiftData } = await supabase
-          .from('cash_shifts')
-          .select('*')
-          .eq('company_id', context.companyId)
-          .eq('status', 'ABIERTO')
-          .order('opened_at', { ascending: false })
-          .limit(1)
-          .maybeSingle();
+        const db = await getDb();
+        const shiftRows = await db.select<any[]>(
+          "SELECT * FROM cash_shifts WHERE company_id = ? AND status = 'ABIERTO' ORDER BY opened_at DESC LIMIT 1",
+          [context.companyId]
+        );
 
-        if (shiftData) {
+        if (shiftRows.length > 0) {
+          const shiftData = shiftRows[0];
           setActiveShift({
             id: shiftData.id,
             companyId: shiftData.company_id,

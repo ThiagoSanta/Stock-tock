@@ -13,15 +13,14 @@ import {
 import { Link } from 'react-router-dom';
 import { MetricCard } from '@/presentation/components/MetricCard';
 import { PageHeader, Button, Badge } from '@/presentation/components/ui';
-import { createClient } from '@/utils/supabase/client';
 import { getCompanyContext } from '@/utils/supabase/companyContext';
 import { PosModal } from '@/presentation/modules/pos/PosModal';
-import { SupabaseProductRepository } from '@/core/infrastructure/repositories/SupabaseProductRepository';
-import { SupabaseSaleRepository } from '@/core/infrastructure/repositories/SupabaseSaleRepository';
+import { SqliteProductRepository, SqliteSaleRepository } from '@/core/infrastructure/repositories';
 import { ProcessDirectSaleUseCase } from '@/core/application/use-cases/sales/ProcessDirectSaleUseCase';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
 import { Sale } from '@/core/domain/sales/types';
 import { useUserRole } from '@/utils/security/UserRoleContext';
+import { getDb } from '@/utils/db/database';
 
 interface CompanyData {
   id: string;
@@ -50,8 +49,8 @@ export function DashboardPage() {
   const [isPosOpen, setIsPosOpen] = useState(false);
   const { permissions } = useUserRole();
 
-  const productRepo = useMemo(() => new SupabaseProductRepository(), []);
-  const saleRepo = useMemo(() => new SupabaseSaleRepository(), []);
+  const productRepo = useMemo(() => new SqliteProductRepository(), []);
+  const saleRepo = useMemo(() => new SqliteSaleRepository(), []);
   const processSaleUseCase = useMemo(() => new ProcessDirectSaleUseCase(saleRepo), [saleRepo]);
 
   const loadData = async () => {
@@ -66,40 +65,34 @@ export function DashboardPage() {
       });
       setDefaultWarehouseId(context.defaultWarehouseId);
 
-      const supabase = createClient();
+      const db = await getDb();
 
-      // Carga paralela por HTTP/2 de todos los datos del dashboard en un solo roundtrip
-      const [prods, salesRes, allSalesTotalsRes, movsRes] = await Promise.all([
+      const [prods, recentSalesRows, allSalesRows, movsRows] = await Promise.all([
         productRepo.getProductsWithStock(context.companyId),
-        supabase
-          .from('sales')
-          .select('*')
-          .eq('company_id', context.companyId)
-          .order('created_at', { ascending: false })
-          .limit(10),
-        supabase
-          .from('sales')
-          .select('total_amount')
-          .eq('company_id', context.companyId),
-        supabase
-          .from('stock_movements')
-          .select(
-            'id, movement_type, quantity, balance_physical_after, created_at, notes, product:products(name)'
-          )
-          .eq('company_id', context.companyId)
-          .order('created_at', { ascending: false })
-          .limit(6),
+        db.select<any[]>(
+          'SELECT * FROM sales WHERE company_id = ? ORDER BY created_at DESC LIMIT 10',
+          [context.companyId]
+        ),
+        db.select<any[]>(
+          'SELECT total_amount FROM sales WHERE company_id = ?',
+          [context.companyId]
+        ),
+        db.select<any[]>(
+          `SELECT m.id, m.movement_type, m.quantity, m.balance_physical_after, m.created_at, m.notes,
+                  p.name as product_name
+           FROM stock_movements m
+           JOIN products p ON p.id = m.product_id
+           WHERE m.company_id = ? ORDER BY m.created_at DESC LIMIT 6`,
+          [context.companyId]
+        ),
       ]);
 
       setProducts(prods);
-      setRecentSales((salesRes.data as any) || []);
+      setRecentSales(recentSalesRows);
       setAllSalesTotal(
-        (allSalesTotalsRes.data || []).reduce(
-          (acc: number, row: any) => acc + (Number(row.total_amount) || 0),
-          0
-        )
+        allSalesRows.reduce((acc: number, row: any) => acc + (Number(row.total_amount) || 0), 0)
       );
-      setRecentMovements((movsRes.data as any) || []);
+      setRecentMovements(movsRows.map((r: any) => ({ ...r, product: { name: r.product_name } })));
     } catch (err) {
       console.error('Error cargando dashboard:', err);
     }

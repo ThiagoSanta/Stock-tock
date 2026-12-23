@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { Settings, Database, ShieldAlert, Sun, Moon } from 'lucide-react';
 import { PageHeader, Button, Badge } from '@/presentation/components/ui';
 import { CompanySettings, WarehouseSettings } from '@/core/domain/settings/types';
-import { SupabaseSettingsRepository } from '@/core/infrastructure/repositories/SupabaseSettingsRepository';
+import { SqliteSettingsRepository } from '@/core/infrastructure/repositories';
 import { GetCompanySettingsUseCase } from '@/core/application/use-cases/settings/GetCompanySettingsUseCase';
 import { UpdateCompanySettingsUseCase, UpdateCompanyDTO } from '@/core/application/use-cases/settings/UpdateCompanySettingsUseCase';
 import { ManageWarehousesUseCase, CreateWarehouseDTO } from '@/core/application/use-cases/settings/ManageWarehousesUseCase';
@@ -25,7 +25,7 @@ export function SettingsPage() {
   const { theme, toggleTheme, isDark } = useTheme();
   const { isInstallable, isInstalled, installApp } = usePwaInstall();
 
-  const settingsRepo = useMemo(() => new SupabaseSettingsRepository(), []);
+  const settingsRepo = useMemo(() => new SqliteSettingsRepository(), []);
   const getSettingsUseCase = useMemo(() => new GetCompanySettingsUseCase(settingsRepo), [settingsRepo]);
   const updateCompanyUseCase = useMemo(() => new UpdateCompanySettingsUseCase(settingsRepo), [settingsRepo]);
   const manageWhUseCase = useMemo(() => new ManageWarehousesUseCase(settingsRepo), [settingsRepo]);

@@ -99,11 +99,18 @@ export function Sidebar({
       <div className="h-14 flex items-center border-b border-zinc-200/80 dark:border-zinc-800 shrink-0 px-3">
         {!isCollapsed ? (
           <div className="flex items-center justify-between w-full">
-            <div className="flex flex-col leading-none">
-              <span className="text-[15px] font-extrabold tracking-tight text-zinc-900 dark:text-zinc-100">
-                Stock<span className="text-lime-500 font-black">·</span>tock
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                aria-hidden="true"
+                className="w-6 h-6 rounded-md bg-zinc-950 border border-lime-500/90 flex items-center justify-center shrink-0 shadow-2xs"
+              >
+                <span className="text-[11px] font-black tracking-tighter text-white leading-none">
+                  S<span className="text-lime-400">.</span>
+                </span>
+              </div>
+              <span className="text-[15px] font-extrabold tracking-tight text-zinc-900 dark:text-zinc-100 leading-none truncate">
+                Stock<span className="text-lime-500 font-black">-</span>tock
               </span>
-              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 font-medium mt-0.5">Control Comercial</span>
             </div>
 
             <button
@@ -144,8 +151,11 @@ export function Sidebar({
               <Search className="w-3.5 h-3.5 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200 transition-colors shrink-0" aria-hidden="true" />
               <span className="text-xs text-zinc-500 dark:text-zinc-400 truncate">Buscar...</span>
             </span>
-            <kbd className="text-[11px] bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 px-1 py-px rounded font-sans font-medium leading-none shrink-0">
-              {isMac ? '⌘K' : '⌃K'}
+            <kbd
+              style={{ fontFamily: 'inherit' }}
+              className="text-[10px] bg-zinc-200/75 dark:bg-zinc-800 border border-zinc-300/80 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 px-1.5 py-0.5 rounded font-sans font-semibold tracking-tight leading-none shrink-0"
+            >
+              {isMac ? '⌘ + K' : 'Ctrl + K'}
             </kbd>
           </button>
         ) : (

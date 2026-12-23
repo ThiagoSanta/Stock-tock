@@ -11,7 +11,7 @@ import {
   Banknote,
 } from 'lucide-react';
 import { SupplierWithMetrics } from '@/core/domain/contacts/types';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 interface SupplierAccountMovement {
   id: string;
@@ -50,24 +50,25 @@ export function SupplierAccountStatementModal({
     async function loadHistory() {
       setLoading(true);
       try {
-        const supabase = createClient();
+        const db = await getDb();
 
         // 1. Obtener compras a este proveedor
-        const { data: purchasesData } = await supabase
-          .from('purchases')
-          .select('id, purchase_number, total_amount, status, notes, created_at')
-          .eq('company_id', activeSupplier.companyId)
-          .eq('supplier_id', activeSupplier.id)
-          .neq('status', 'CANCELADA')
-          .order('created_at', { ascending: true });
+        const purchasesData = await db.select<any[]>(
+          `SELECT id, purchase_number, total_amount, status, notes, created_at
+           FROM purchases
+           WHERE company_id = ? AND supplier_id = ? AND status != 'CANCELADA'
+           ORDER BY created_at ASC`,
+          [activeSupplier.companyId, activeSupplier.id]
+        );
 
         // 2. Obtener pagos emitidos a este proveedor
-        const { data: paymentsData } = await supabase
-          .from('supplier_payments')
-          .select('id, payment_order_number, amount, payment_method, notes, created_at')
-          .eq('company_id', activeSupplier.companyId)
-          .eq('supplier_id', activeSupplier.id)
-          .order('created_at', { ascending: true });
+        const paymentsData = await db.select<any[]>(
+          `SELECT id, payment_order_number, amount, payment_method, notes, created_at
+           FROM supplier_payments
+           WHERE company_id = ? AND supplier_id = ?
+           ORDER BY created_at ASC`,
+          [activeSupplier.companyId, activeSupplier.id]
+        );
 
         // 3. Unificar cronológicamente
         const allItems: {

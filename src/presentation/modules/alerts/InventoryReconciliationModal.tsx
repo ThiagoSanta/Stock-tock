@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { InventoryExportRow } from '@/core/domain/alerts/types';
 import { AdjustStockUseCase } from '@/core/application/use-cases/inventory/AdjustStockUseCase';
-import { SupabaseInventoryRepository } from '@/core/infrastructure/repositories/SupabaseInventoryRepository';
+import { SqliteInventoryRepository } from '@/core/infrastructure/repositories/SqliteInventoryRepository';
 
 interface InventoryReconciliationModalProps {
   isOpen: boolean;
@@ -47,7 +47,7 @@ export function InventoryReconciliationModal({
     deficitCount: number;
   } | null>(null);
 
-  const inventoryRepo = useMemo(() => new SupabaseInventoryRepository(), []);
+  const inventoryRepo = useMemo(() => new SqliteInventoryRepository(), []);
   const adjustUseCase = useMemo(() => new AdjustStockUseCase(inventoryRepo), [inventoryRepo]);
 
   if (!isOpen) return null;

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, DollarSign, Printer, CheckCircle2, Building2, User, Banknote, Loader2 } from 'lucide-react';
 import { CustomerWithMetrics } from '@/core/domain/contacts/types';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid, now } from '@/utils/db/database';
 
 interface CustomerPaymentModalProps {
   isOpen: boolean;
@@ -44,21 +44,23 @@ export function CustomerPaymentModal({
     setError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
       const receiptNumber = `REC-${Math.floor(100000 + Math.random() * 900000)}`;
 
-      const { error: insertErr } = await supabase.from('customer_payments').insert({
-        company_id: customer.companyId,
-        customer_id: customer.id,
-        receipt_number: receiptNumber,
-        amount: numAmount,
-        payment_method: paymentMethod,
-        notes: notes.trim() || null,
-      });
-
-      if (insertErr) {
-        throw new Error(insertErr.message);
-      }
+      await db.execute(
+        `INSERT INTO customer_payments (id, company_id, customer_id, receipt_number, amount, payment_method, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uuid(),
+          customer.companyId,
+          customer.id,
+          receiptNumber,
+          numAmount,
+          paymentMethod,
+          notes.trim() || null,
+          now(),
+        ]
+      );
 
       setReceiptGenerated({
         receiptNumber,

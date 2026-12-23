@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, History, Printer, ArrowRight, ArrowRightLeft, Search } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
-import { getCompanyContext } from '@/utils/supabase/companyContext';
+import { getDb } from '@/utils/db/database';
+import { getCompanyContext } from '@/utils/db/companyContext';
 
 interface TransferRecord {
   id: string;
@@ -31,38 +31,28 @@ export function TransferHistoryModal({
   const [search, setSearch] = useState('');
   const [activeRemito, setActiveRemito] = useState<TransferRecord | null>(null);
 
-  const supabase = useMemo(() => createClient(), []);
-
   const loadHistory = async () => {
     setLoading(true);
     try {
       const ctx = await getCompanyContext();
       if (!ctx) return;
 
-      // Consultar movimientos de salida de transferencias (cada transferencia tiene 1 salida)
-      const { data, error } = await supabase
-        .from('stock_movements')
-        .select(`
-          id,
-          reference_id,
-          quantity,
-          created_at,
-          notes,
-          warehouse_id,
-          product_id,
-          products (name, sku),
-          warehouses (name)
-        `)
-        .eq('company_id', ctx.companyId)
-        .eq('movement_type', 'TRANSFERENCIA_SALIDA')
-        .order('created_at', { ascending: false })
-        .limit(100);
+      const db = await getDb();
+      const rows = await db.select<any[]>(
+        `SELECT sm.id, sm.reference_id, sm.quantity, sm.created_at, sm.notes,
+                sm.warehouse_id, sm.product_id,
+                p.name as product_name, p.sku as product_sku,
+                w.name as warehouse_name
+         FROM stock_movements sm
+         LEFT JOIN products p ON p.id = sm.product_id
+         LEFT JOIN warehouses w ON w.id = sm.warehouse_id
+         WHERE sm.company_id = ? AND sm.movement_type = 'TRANSFERENCIA_SALIDA'
+         ORDER BY sm.created_at DESC
+         LIMIT 100`,
+        [ctx.companyId]
+      );
 
-      if (error) throw error;
-
-      // Para cada salida, obtener el destino desde la entrada correspondiente o las notas
-      const list: TransferRecord[] = (data || []).map((m: any) => {
-        // Notas suele ser: "Motivo (Hacia Depósito Destino)" o "Transferencia hacia Depósito Destino"
+      const list: TransferRecord[] = (rows || []).map((m: any) => {
         let destName = 'Depósito Destino';
         const match = m.notes?.match(/Hacia (.+?)\)?$/i) || m.notes?.match(/hacia (.+?)$/i);
         if (match) {
@@ -73,10 +63,10 @@ export function TransferHistoryModal({
           id: m.id,
           transferNumber: m.reference_id || `TRF-${m.id.slice(0, 6).toUpperCase()}`,
           createdAt: m.created_at,
-          productName: m.products?.name || 'Producto',
-          productSku: m.products?.sku || '—',
+          productName: m.product_name || 'Producto',
+          productSku: m.product_sku || '—',
           quantity: Math.abs(Number(m.quantity)),
-          originWarehouse: m.warehouses?.name || 'Depósito Origen',
+          originWarehouse: m.warehouse_name || 'Depósito Origen',
           destWarehouse: destName,
           notes: m.notes,
         };

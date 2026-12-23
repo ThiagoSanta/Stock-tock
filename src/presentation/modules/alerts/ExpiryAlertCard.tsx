@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Calendar, AlertTriangle, AlertCircle, Clock, ShieldAlert } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 interface ExpiringLot {
   id: string;
@@ -19,31 +19,24 @@ export function ExpiryAlertCard({ companyId }: { companyId: string }) {
   const [loading, setLoading] = useState(true);
   const [filterRange, setFilterRange] = useState<'ALL' | 'EXPIRED' | '30' | '60' | '90'>('ALL');
 
-  const supabase = useMemo(() => createClient(), []);
-
   useEffect(() => {
     if (!companyId) return;
 
     const fetchLots = async () => {
       setLoading(true);
       try {
-        const { data, error } = await supabase
-          .from('stock_lots')
-          .select(`
-            id,
-            lot_number,
-            expiry_date,
-            current_quantity,
-            unit_cost,
-            products (name, sku),
-            warehouses (name)
-          `)
-          .eq('company_id', companyId)
-          .gt('current_quantity', 0)
-          .not('expiry_date', 'is', null)
-          .order('expiry_date', { ascending: true });
-
-        if (error) throw error;
+        const db = await getDb();
+        const data = await db.select<any[]>(
+          `SELECT sl.id, sl.lot_number, sl.expiry_date, sl.current_quantity, sl.unit_cost,
+                  p.name as product_name, p.sku as product_sku,
+                  w.name as warehouse_name
+           FROM stock_lots sl
+           LEFT JOIN products p ON p.id = sl.product_id
+           LEFT JOIN warehouses w ON w.id = sl.warehouse_id
+           WHERE sl.company_id = ? AND sl.current_quantity > 0 AND sl.expiry_date IS NOT NULL
+           ORDER BY sl.expiry_date ASC`,
+          [companyId]
+        );
 
         const now = new Date();
         const mapped: ExpiringLot[] = (data || []).map((l: any) => {
@@ -55,9 +48,9 @@ export function ExpiryAlertCard({ companyId }: { companyId: string }) {
             expiry_date: l.expiry_date,
             current_quantity: Number(l.current_quantity),
             unit_cost: Number(l.unit_cost),
-            product_name: l.products?.name || 'Producto',
-            product_sku: l.products?.sku || '—',
-            warehouse_name: l.warehouses?.name || 'Depósito',
+            product_name: l.product_name || 'Producto',
+            product_sku: l.product_sku || '—',
+            warehouse_name: l.warehouse_name || 'Depósito',
             daysRemaining: days,
           };
         });

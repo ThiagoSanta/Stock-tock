@@ -16,7 +16,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { CustomerWithMetrics } from '@/core/domain/contacts/types';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 interface CustomerProfileModalProps {
   isOpen: boolean;
@@ -65,17 +65,16 @@ export function CustomerProfileModal({
     async function loadCustomerProfile() {
       setLoading(true);
       try {
-        const supabase = createClient();
+        const db = await getDb();
 
         // 1. Obtener todas las ventas del cliente
-        const { data: salesData, error: salesErr } = await supabase
-          .from('sales')
-          .select('id, sale_number, total_amount, payment_method, notes, created_at')
-          .eq('company_id', activeCustomer.companyId)
-          .eq('customer_id', activeCustomer.id)
-          .order('created_at', { ascending: false });
-
-        if (salesErr) throw salesErr;
+        const salesData = await db.select<any[]>(
+          `SELECT id, sale_number, total_amount, payment_method, notes, created_at
+           FROM sales
+           WHERE company_id = ? AND customer_id = ?
+           ORDER BY created_at DESC`,
+          [activeCustomer.companyId, activeCustomer.id]
+        );
 
         const mappedSales: CustomerSale[] = (salesData || []).map((s: any) => ({
           id: s.id,
@@ -91,15 +90,14 @@ export function CustomerProfileModal({
         // 2. Obtener productos favoritos / más comprados desde sale_items
         const saleIds = (salesData || []).map((s: any) => s.id);
         if (saleIds.length > 0) {
-          const { data: itemsData } = await supabase
-            .from('sale_items')
-            .select(`
-              product_id,
-              quantity,
-              subtotal,
-              products (name, sku)
-            `)
-            .in('sale_id', saleIds);
+          const placeholders = saleIds.map(() => '?').join(',');
+          const itemsData = await db.select<any[]>(
+            `SELECT si.product_id, si.quantity, si.subtotal, p.name as product_name, p.sku as product_sku
+             FROM sale_items si
+             LEFT JOIN products p ON p.id = si.product_id
+             WHERE si.sale_id IN (${placeholders})`,
+            saleIds
+          );
 
           const itemMap = new Map<string, TopPurchasedItem>();
           (itemsData || []).forEach((row: any) => {
@@ -111,8 +109,8 @@ export function CustomerProfileModal({
             if (!existing) {
               itemMap.set(pid, {
                 productId: pid,
-                name: row.products?.name || 'Producto',
-                sku: row.products?.sku || '—',
+                name: row.product_name || 'Producto',
+                sku: row.product_sku || '—',
                 totalQuantity: qty,
                 totalSpent: spent,
               });

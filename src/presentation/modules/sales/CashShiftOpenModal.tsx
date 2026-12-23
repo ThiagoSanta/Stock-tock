@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, Banknote, User, Clock, Loader2, CheckCircle2 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid, now } from '@/utils/db/database';
 
 export interface CashShift {
   id: string;
@@ -52,32 +52,28 @@ export function CashShiftOpenModal({
     setError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
+      const id = uuid();
+      const openedAt = now();
+      const trimmedCashier = cashierName.trim();
+      const trimmedNotes = notes.trim() || null;
 
-      const { data, error: insertErr } = await supabase
-        .from('cash_shifts')
-        .insert({
-          company_id: companyId,
-          shift_type: shiftType,
-          cashier_name: cashierName.trim(),
-          initial_cash: numInitialCash,
-          status: 'ABIERTO',
-          notes: notes.trim() || null,
-        })
-        .select('*')
-        .single();
-
-      if (insertErr || !data) throw new Error(insertErr?.message || 'Error al abrir el turno');
+      await db.execute(
+        `INSERT INTO cash_shifts
+           (id, company_id, shift_type, cashier_name, initial_cash, opening_balance, expected_balance, status, notes, opened_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'ABIERTO', ?, ?)`,
+        [id, companyId, shiftType, trimmedCashier, numInitialCash, numInitialCash, numInitialCash, trimmedNotes, openedAt]
+      );
 
       const mappedShift: CashShift = {
-        id: data.id,
-        companyId: data.company_id,
-        shiftType: data.shift_type,
-        cashierName: data.cashier_name,
-        initialCash: Number(data.initial_cash || 0),
-        status: data.status,
-        notes: data.notes,
-        openedAt: data.opened_at,
+        id,
+        companyId,
+        shiftType,
+        cashierName: trimmedCashier,
+        initialCash: numInitialCash,
+        status: 'ABIERTO',
+        notes: trimmedNotes ?? undefined,
+        openedAt,
       };
 
       onShiftOpened(mappedShift);

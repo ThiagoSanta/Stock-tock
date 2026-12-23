@@ -9,7 +9,7 @@ import {
   Loader2,
   Boxes,
 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid, now } from '@/utils/db/database';
 
 interface ParsedProductRow {
   sku: string;
@@ -164,7 +164,7 @@ export function ProductImportModal({
     }
   };
 
-  // Ejecutar importación masiva en Supabase
+  // Ejecutar importación masiva en SQLite
   const handleExecuteImport = async () => {
     const validRows = rows.filter((r) => r.isValid);
     if (validRows.length === 0) return;
@@ -173,14 +173,14 @@ export function ProductImportModal({
     setGeneralError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
 
       // 1. Resolver o crear categorías
       const uniqueCategoryNames = Array.from(new Set(validRows.map((r) => r.category.trim()))).filter(Boolean);
-      const { data: existingCategories } = await supabase
-        .from('categories')
-        .select('id, name')
-        .eq('company_id', companyId);
+      const existingCategories = await db.select<{ id: string; name: string }[]>(
+        'SELECT id, name FROM categories WHERE company_id = ?',
+        [companyId]
+      );
 
       const categoryMap = new Map<string, string>();
       (existingCategories || []).forEach((c) => {
@@ -189,85 +189,84 @@ export function ProductImportModal({
 
       for (const catName of uniqueCategoryNames) {
         if (!categoryMap.has(catName.toLowerCase())) {
-          const slug = catName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-          const { data: newCat, error: catErr } = await supabase
-            .from('categories')
-            .insert({
-              company_id: companyId,
-              name: catName,
-              slug: slug || 'cat-' + Date.now(),
-            })
-            .select('id, name')
-            .single();
-
-          if (!catErr && newCat) {
-            categoryMap.set(newCat.name.toLowerCase(), newCat.id);
-          }
+          const catId = uuid();
+          const slug = catName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'cat-' + Date.now();
+          await db.execute(
+            'INSERT INTO categories (id, company_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)',
+            [catId, companyId, catName, slug, now()]
+          );
+          categoryMap.set(catName.toLowerCase(), catId);
         }
       }
 
-      // 2. Insertar productos en Supabase
+      // 2. Insertar productos en SQLite
       let initialStockCounter = 0;
 
       for (const row of validRows) {
         const catId = categoryMap.get(row.category.toLowerCase()) || null;
+        const prodId = uuid();
 
-        // Upsert producto por SKU
-        const { data: prodData, error: prodErr } = await supabase
-          .from('products')
-          .upsert(
-            {
-              company_id: companyId,
-              category_id: catId,
-              sku: row.sku,
-              name: row.name,
-              barcode: row.barcode || null,
-              unit_of_measure: row.unit || 'UNIDAD',
-              cost_price: row.costPrice,
-              sale_price: row.salePrice,
-              min_stock_alert: row.minStockAlert,
-              active: true,
-            },
-            { onConflict: 'company_id,sku' }
-          )
-          .select('id')
-          .single();
+        // Upsert producto por company_id+sku
+        await db.execute(
+          `INSERT INTO products (id, company_id, category_id, sku, name, barcode, unit_of_measure, cost_price, sale_price, min_stock_alert, active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(company_id, sku) DO UPDATE SET
+             name = excluded.name,
+             category_id = excluded.category_id,
+             barcode = excluded.barcode,
+             cost_price = excluded.cost_price,
+             sale_price = excluded.sale_price,
+             min_stock_alert = excluded.min_stock_alert,
+             updated_at = excluded.updated_at`,
+          [
+            prodId,
+            companyId,
+            catId,
+            row.sku,
+            row.name,
+            row.barcode || null,
+            row.unit || 'UNIDAD',
+            row.costPrice,
+            row.salePrice,
+            row.minStockAlert,
+            now(),
+            now(),
+          ]
+        );
 
-        if (prodErr || !prodData) {
-          console.error(`Error importando producto ${row.sku}:`, prodErr);
-          continue;
-        }
+        // Obtener el id real (podría ser el existente en caso de conflict)
+        const existing = await db.select<{ id: string }[]>(
+          'SELECT id FROM products WHERE company_id = ? AND sku = ?',
+          [companyId, row.sku]
+        );
+        const realProdId = existing?.[0]?.id || prodId;
 
         // 3. Asentar stock inicial si corresponde
         if (row.initialStock > 0 && defaultWarehouseId) {
           initialStockCounter++;
 
           // Upsert en inventory_stock
-          await supabase.from('inventory_stock').upsert(
-            {
-              company_id: companyId,
-              warehouse_id: defaultWarehouseId,
-              product_id: prodData.id,
-              physical_stock: row.initialStock,
-              reserved_stock: 0,
-            },
-            { onConflict: 'company_id,warehouse_id,product_id' }
+          await db.execute(
+            `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, physical_stock, reserved_stock, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+             ON CONFLICT(company_id, warehouse_id, product_id) DO UPDATE SET
+               physical_stock = excluded.physical_stock,
+               updated_at = excluded.updated_at`,
+            [uuid(), companyId, defaultWarehouseId, realProdId, row.initialStock, now(), now()]
           );
 
-          // Asentar movimiento inicial en Kardex
-          await supabase.from('stock_movements').insert({
-            company_id: companyId,
-            warehouse_id: defaultWarehouseId,
-            product_id: prodData.id,
-            movement_type: 'INGRESO_AJUSTE',
-            quantity: row.initialStock,
-            balance_physical_after: row.initialStock,
-            balance_reserved_after: 0,
-            balance_available_after: row.initialStock,
-            unit_cost: row.costPrice,
-            reference_type: 'INVENTORY_IMPORT',
-            notes: 'Carga masiva de stock inicial desde planilla CSV',
-          });
+          // Movimiento inicial en Kardex
+          await db.execute(
+            `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, quantity,
+              balance_physical_after, balance_reserved_after, balance_available_after, unit_cost,
+              reference_type, notes, created_at)
+             VALUES (?, ?, ?, ?, 'INGRESO_AJUSTE', ?, ?, 0, ?, ?, 'INVENTORY_IMPORT', ?, ?)`,
+            [
+              uuid(), companyId, defaultWarehouseId, realProdId,
+              row.initialStock, row.initialStock, row.initialStock,
+              row.costPrice, 'Carga masiva de stock inicial desde planilla CSV', now(),
+            ]
+          );
         }
       }
 

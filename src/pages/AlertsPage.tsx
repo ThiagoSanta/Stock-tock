@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { PageHeader, Button } from '@/presentation/components/ui';
 import { SystemAlert, InventoryExportRow } from '@/core/domain/alerts/types';
-import { SupabaseAlertRepository } from '@/core/infrastructure/repositories/SupabaseAlertRepository';
+import { SqliteAlertRepository } from '@/core/infrastructure/repositories';
 import { GetSystemAlertsUseCase } from '@/core/application/use-cases/alerts/GetSystemAlertsUseCase';
 import { ExportInventoryReportUseCase } from '@/core/application/use-cases/alerts/ExportInventoryReportUseCase';
 import { AlertCard } from '@/presentation/modules/alerts/AlertCard';
@@ -36,7 +36,7 @@ export function AlertsPage() {
   const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
   const [isReconcileModalOpen, setIsReconcileModalOpen] = useState(false);
 
-  const alertRepo = useMemo(() => new SupabaseAlertRepository(), []);
+  const alertRepo = useMemo(() => new SqliteAlertRepository(), []);
   const getAlertsUseCase = useMemo(() => new GetSystemAlertsUseCase(alertRepo), [alertRepo]);
   const exportUseCase = useMemo(() => new ExportInventoryReportUseCase(alertRepo), [alertRepo]);
 

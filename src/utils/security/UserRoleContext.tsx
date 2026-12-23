@@ -1,8 +1,14 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { UserRole, UserProfile, RolePermissions, ROLE_PERMISSIONS } from '@/core/domain/security/types';
 import { AuditService } from '@/core/application/services/AuditService';
-import { getCompanyContext } from '@/utils/supabase/companyContext';
+import { getCompanyContext } from '@/utils/db/companyContext';
 import { useAuth } from '@/utils/security/AuthContext';
+
+export const ROLE_AVATAR_COLORS: Record<UserRole, string> = {
+  ADMIN: 'bg-zinc-900 dark:bg-zinc-700',
+  CASHIER: 'bg-emerald-600',
+  WAREHOUSE: 'bg-amber-600',
+};
 
 export const DEFAULT_PROFILES: UserProfile[] = [
   {
@@ -34,6 +40,8 @@ interface UserRoleContextType {
   availableProfiles: UserProfile[];
   switchProfile: (profile: UserProfile) => Promise<void>;
   createProfile: (profile: Omit<UserProfile, 'id'>) => void;
+  updateProfile: (id: string, updates: Partial<Omit<UserProfile, 'id'>>) => void;
+  deleteProfile: (id: string) => boolean;
 }
 
 const UserRoleContext = createContext<UserRoleContextType | undefined>(undefined);
@@ -64,27 +72,22 @@ export function UserRoleProvider({ children }: { children: React.ReactNode }) {
     return profiles[0] || DEFAULT_PROFILES[0];
   });
 
-  // Sincronizar con el rol real verificado en base de datos cuando exista membresía
+  // Sincronizar con el rol real verificado en base de datos cuando exista membresía remota
   useEffect(() => {
-    if (user && membership) {
-      const colorMap: Record<UserRole, string> = {
-        ADMIN: 'bg-zinc-900',
-        CASHIER: 'bg-emerald-600',
-        WAREHOUSE: 'bg-amber-600',
-      };
+    if (user && membership && user.id !== 'local-user') {
       setCurrentUser({
         id: user.id,
         name: membership.fullName || user.email || 'Operador',
         role: membership.role,
         email: user.email,
-        avatarColor: colorMap[membership.role] || 'bg-zinc-900',
+        avatarColor: ROLE_AVATAR_COLORS[membership.role] || 'bg-zinc-900',
       });
     }
   }, [user, membership]);
 
   const permissions = ROLE_PERMISSIONS[currentUser.role] || ROLE_PERMISSIONS.CASHIER;
 
-  const switchProfile = async (newProfile: UserProfile) => {
+  const switchProfile = useCallback(async (newProfile: UserProfile) => {
     const oldName = currentUser.name;
     const oldRole = currentUser.role;
     setCurrentUser(newProfile);
@@ -110,32 +113,84 @@ export function UserRoleProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Silencioso
     }
-  };
+  }, [currentUser.name, currentUser.role]);
 
-  const createProfile = (profileData: Omit<UserProfile, 'id'>) => {
+  const createProfile = useCallback((profileData: Omit<UserProfile, 'id'>) => {
     const newProfile: UserProfile = {
       ...profileData,
       id: `user-${Date.now().toString().slice(-6)}`,
     };
-    const updated = [...profiles, newProfile];
+    setProfiles((prev) => {
+      const updated = [...prev, newProfile];
+      try {
+        localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
+      } catch {
+        // Silencioso
+      }
+      return updated;
+    });
+  }, []);
+
+  const updateProfile = useCallback((id: string, updates: Partial<Omit<UserProfile, 'id'>>) => {
+    setProfiles((prev) => {
+      const updated = prev.map((p) => (p.id === id ? { ...p, ...updates } : p));
+      try {
+        localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
+      } catch {
+        // Silencioso
+      }
+      return updated;
+    });
+    setCurrentUser((prev) => {
+      if (prev.id !== id) return prev;
+      const next = { ...prev, ...updates };
+      try {
+        localStorage.setItem('stocktock_active_profile', JSON.stringify(next));
+      } catch {
+        // Silencioso
+      }
+      return next;
+    });
+  }, []);
+
+  const deleteProfile = useCallback((id: string): boolean => {
+    if (profiles.length <= 1) return false;
+    const updated = profiles.filter((p) => p.id !== id);
+    if (updated.length === profiles.length) return false;
+
     setProfiles(updated);
     try {
       localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
     } catch {
       // Silencioso
     }
-  };
+
+    if (currentUser.id === id && updated[0]) {
+      setCurrentUser(updated[0]);
+      try {
+        localStorage.setItem('stocktock_active_profile', JSON.stringify(updated[0]));
+      } catch {
+        // Silencioso
+      }
+    }
+    return true;
+  }, [profiles, currentUser.id]);
+
+  const contextValue = useMemo(
+    () => ({
+      currentUser,
+      permissions,
+      availableProfiles: profiles,
+      switchProfile,
+      createProfile,
+      updateProfile,
+      deleteProfile,
+    }),
+    [currentUser, permissions, profiles, switchProfile, createProfile, updateProfile, deleteProfile]
+  );
 
   return (
-    <UserRoleContext.Provider
-      value={{
-        currentUser,
-        permissions,
-        availableProfiles: profiles,
-        switchProfile,
-        createProfile,
-      }}
-    >
+    <UserRoleContext.Provider value={contextValue}>
       {children}
     </UserRoleContext.Provider>
   );

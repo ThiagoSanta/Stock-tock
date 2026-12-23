@@ -9,7 +9,7 @@ import {
   Boxes,
 } from 'lucide-react';
 import { SaleWithDetails } from '@/core/application/ports/ISaleRepository';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, withTransaction, uuid, now } from '@/utils/db/database';
 
 interface SaleReturnModalProps {
   isOpen: boolean;
@@ -70,57 +70,96 @@ export function SaleReturnModal({
     setError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
 
       // Resolver ID del depósito de la venta
       let effectiveWarehouseId = sale.warehouseId || (sale as any).warehouse_id;
       if (!effectiveWarehouseId) {
-        const { data: wh } = await supabase
-          .from('warehouses')
-          .select('id')
-          .eq('company_id', sale.companyId)
-          .eq('is_default', true)
-          .maybeSingle();
-        effectiveWarehouseId = wh?.id;
-      }
-      if (!effectiveWarehouseId) {
-        const { data: anyWh } = await supabase
-          .from('warehouses')
-          .select('id')
-          .eq('company_id', sale.companyId)
-          .limit(1)
-          .maybeSingle();
-        effectiveWarehouseId = anyWh?.id || '';
+        const whRows = await db.select<any[]>(
+          'SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1',
+          [sale.companyId]
+        );
+        effectiveWarehouseId = whRows[0]?.id || '';
       }
 
       if (!effectiveWarehouseId) {
         throw new Error('No se encontró un depósito válido para reingresar el stock.');
       }
 
-      const { data: returnRes, error: rpcErr } = await supabase.rpc('rpc_process_sale_return', {
-        p_company_id: sale.companyId,
-        p_sale_id: sale.id,
-        p_warehouse_id: effectiveWarehouseId,
-        p_reason: reason.trim(),
-        p_items: itemsToReturn.map((it) => ({
-          saleItemId: it.id,
-          quantity: it.returnQty,
-        })),
+      const returnNumber = `DEV-${Date.now().toString().slice(-4)}${Math.floor(1000 + Math.random() * 9000)}`;
+      const returnId = uuid();
+      const createdAt = now();
+
+      await withTransaction(async (tx) => {
+        await tx.execute(
+          `INSERT INTO sale_returns (id, company_id, sale_id, warehouse_id, return_number, total_refund, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [returnId, sale.companyId, sale.id, effectiveWarehouseId, returnNumber, totalRefund, reason.trim(), createdAt]
+        );
+
+        for (const it of itemsToReturn) {
+          await tx.execute(
+            `INSERT INTO sale_return_items (id, return_id, sale_item_id, product_id, variant_id, quantity, unit_price, subtotal)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [uuid(), returnId, it.id, it.productId, it.variantId ?? null, it.returnQty, it.unitPrice, it.refundSubtotal]
+          );
+
+          const stockRows = await tx.select<any[]>(
+            `SELECT * FROM inventory_stock
+             WHERE company_id = ? AND warehouse_id = ? AND product_id = ? AND variant_id IS ?`,
+            [sale.companyId, effectiveWarehouseId, it.productId, it.variantId ?? null]
+          );
+
+          let newPhysical = it.returnQty;
+          let reserved = 0;
+          if (stockRows.length > 0) {
+            const st = stockRows[0];
+            newPhysical = Number(st.physical_stock || 0) + it.returnQty;
+            reserved = Number(st.reserved_stock || 0);
+            await tx.execute(
+              'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
+              [newPhysical, st.id]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
+               VALUES (?, ?, ?, ?, ?, ?, 0)`,
+              [uuid(), sale.companyId, effectiveWarehouseId, it.productId, it.variantId ?? null, newPhysical]
+            );
+          }
+
+          await tx.execute(
+            `INSERT INTO stock_movements
+               (id, company_id, warehouse_id, product_id, variant_id, movement_type, reference_type, reference_id,
+                quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at)
+             VALUES (?, ?, ?, ?, ?, 'INGRESO_DEVOLUCION', 'SALE_RETURN', ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              uuid(),
+              sale.companyId,
+              effectiveWarehouseId,
+              it.productId,
+              it.variantId ?? null,
+              returnId,
+              it.returnQty,
+              newPhysical,
+              reserved,
+              newPhysical - reserved,
+              `Devolución ${returnNumber} (Venta ${sale.saleNumber}): ${reason.trim()}`,
+              createdAt,
+            ]
+          );
+        }
       });
 
-      if (rpcErr || !returnRes) {
-        throw new Error(rpcErr?.message || 'Error al procesar la devolución.');
-      }
-
       setReturnVoucher({
-        returnNumber: returnRes.returnNumber,
+        returnNumber,
         items: itemsToReturn.map((it) => ({
           name: it.productName,
           qty: it.returnQty,
           unitPrice: it.unitPrice,
           subtotal: it.refundSubtotal,
         })),
-        totalRefund: Number(returnRes.totalRefund ?? totalRefund),
+        totalRefund,
         date: new Date().toLocaleString('es-AR'),
       });
 

@@ -5,7 +5,8 @@ import {
   InventoryStockDetailed,
   StockMovementDetailed,
 } from '@/core/application/ports/IInventoryRepository';
-import { SupabaseInventoryRepository } from '@/core/infrastructure/repositories/SupabaseInventoryRepository';
+import { SqliteInventoryRepository } from '@/core/infrastructure/repositories';
+import { SqliteSettingsRepository } from '@/core/infrastructure/repositories';
 import { GetInventoryBalanceUseCase } from '@/core/application/use-cases/inventory/GetInventoryBalanceUseCase';
 import { GetKardexUseCase } from '@/core/application/use-cases/inventory/GetKardexUseCase';
 import { AdjustStockUseCase } from '@/core/application/use-cases/inventory/AdjustStockUseCase';
@@ -17,7 +18,6 @@ import { TransferStockModal } from '@/presentation/modules/inventory/TransferSto
 import { TransferHistoryModal } from '@/presentation/modules/inventory/TransferHistoryModal';
 import { MetricCard } from '@/presentation/components/MetricCard';
 import { getCompanyContext } from '@/utils/supabase/companyContext';
-import { createClient } from '@/utils/supabase/client';
 import { WarehouseSettings } from '@/core/domain/settings/types';
 
 export function InventoryPage() {
@@ -35,7 +35,8 @@ export function InventoryPage() {
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
   const [selectedStockItem, setSelectedStockItem] = useState<InventoryStockDetailed | undefined>();
 
-  const repo = useMemo(() => new SupabaseInventoryRepository(), []);
+  const repo = useMemo(() => new SqliteInventoryRepository(), []);
+  const settingsRepo = useMemo(() => new SqliteSettingsRepository(), []);
   const getBalanceUseCase = useMemo(() => new GetInventoryBalanceUseCase(repo), [repo]);
   const getKardexUseCase = useMemo(() => new GetKardexUseCase(repo), [repo]);
   const adjustStockUseCase = useMemo(() => new AdjustStockUseCase(repo), [repo]);
@@ -50,31 +51,15 @@ export function InventoryPage() {
         if (context.companyName) setCompanyName(context.companyName);
         setWarehouseId(context.defaultWarehouseId);
 
-        const supabase = createClient();
-        const [stocks, movs, whRes] = await Promise.all([
+        const [stocks, movs, warehouseList] = await Promise.all([
           getBalanceUseCase.execute(context.companyId),
           getKardexUseCase.execute(context.companyId, { limit: 100 }),
-          supabase
-            .from('warehouses')
-            .select('*')
-            .eq('company_id', context.companyId)
-            .eq('active', true),
+          settingsRepo.getWarehouses(context.companyId),
         ]);
 
         setStockList(stocks);
         setKardexMovements(movs);
-        setWarehouses(
-          (whRes.data || []).map((w: any) => ({
-            id: w.id,
-            companyId: w.company_id,
-            name: w.name,
-            code: w.code,
-            address: w.address,
-            isDefault: w.is_default,
-            active: w.active,
-            createdAt: w.created_at,
-          }))
-        );
+        setWarehouses(warehouseList.filter((w) => w.active));
       }
     } catch (err) {
       console.error('Error cargando inventario:', err);

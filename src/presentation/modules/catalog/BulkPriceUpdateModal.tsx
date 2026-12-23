@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { X, Percent, ArrowRight, AlertCircle, CheckCircle2, RefreshCw, Calculator } from 'lucide-react';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, withTransaction, now } from '@/utils/db/database';
 import { AuditService } from '@/core/application/services/AuditService';
 import { useUserRole } from '@/utils/security/UserRoleContext';
 
@@ -109,36 +109,40 @@ export function BulkPriceUpdateModal({
     setSuccessCount(null);
 
     try {
-      const supabase = createClient();
+      await withTransaction(async (db) => {
+        for (const item of previewList) {
+          const fields: string[] = ['updated_at = ?'];
+          const values: any[] = [now()];
 
-      // Actualizar en lotes de 20 para confiabilidad
-      let count = 0;
-      for (const item of previewList) {
-        const updatePayload: Record<string, any> = {
-          updated_at: new Date().toISOString(),
-        };
+          if (target === 'SALE_PRICE_PERCENT' || target === 'MARKUP_ON_COST') {
+            fields.push('sale_price = ?');
+            values.push(item.newSalePrice);
+          } else if (target === 'ALL_PRICES_PERCENT') {
+            fields.push('sale_price = ?');
+            values.push(item.newSalePrice);
+            if (item.newWholesalePrice !== undefined) {
+              fields.push('wholesale_price = ?');
+              values.push(item.newWholesalePrice);
+            }
+            if (item.newSpecialPrice !== undefined) {
+              fields.push('special_price = ?');
+              values.push(item.newSpecialPrice);
+            }
+          }
+          if (target === 'COST_PRICE_PERCENT') {
+            fields.push('cost_price = ?');
+            values.push(item.newCostPrice);
+          }
 
-        if (target === 'SALE_PRICE_PERCENT' || target === 'MARKUP_ON_COST') {
-          updatePayload.sale_price = item.newSalePrice;
-        } else if (target === 'ALL_PRICES_PERCENT') {
-          updatePayload.sale_price = item.newSalePrice;
-          if (item.newWholesalePrice !== undefined) updatePayload.wholesale_price = item.newWholesalePrice;
-          if (item.newSpecialPrice !== undefined) updatePayload.special_price = item.newSpecialPrice;
+          values.push(item.id, companyId);
+          await db.execute(
+            `UPDATE products SET ${fields.join(', ')} WHERE id = ? AND company_id = ?`,
+            values
+          );
         }
-        if (target === 'COST_PRICE_PERCENT') {
-          updatePayload.cost_price = item.newCostPrice;
-        }
+      });
 
-        const { error: err } = await supabase
-          .from('products')
-          .update(updatePayload)
-          .eq('id', item.id)
-          .eq('company_id', companyId);
-
-        if (err) throw err;
-        count++;
-      }
-
+      const count = previewList.length;
       setSuccessCount(count);
       await onUpdateComplete();
       // Audit log — no bloqueante

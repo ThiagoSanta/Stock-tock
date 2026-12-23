@@ -1,12 +1,14 @@
-import { SupabaseProductRepository } from '../src/core/infrastructure/repositories/SupabaseProductRepository';
-import { SupabaseInventoryRepository } from '../src/core/infrastructure/repositories/SupabaseInventoryRepository';
-import { SupabaseOrderRepository } from '../src/core/infrastructure/repositories/SupabaseOrderRepository';
-import { SupabaseSaleRepository } from '../src/core/infrastructure/repositories/SupabaseSaleRepository';
-import { SupabasePurchaseRepository } from '../src/core/infrastructure/repositories/SupabasePurchaseRepository';
-import { SupabaseContactRepository } from '../src/core/infrastructure/repositories/SupabaseContactRepository';
-import { SupabaseAlertRepository } from '../src/core/infrastructure/repositories/SupabaseAlertRepository';
-import { SupabaseSettingsRepository } from '../src/core/infrastructure/repositories/SupabaseSettingsRepository';
-import { getCompanyContext } from '../src/utils/supabase/companyContext';
+import {
+  SqliteProductRepository,
+  SqliteInventoryRepository,
+  SqliteOrderRepository,
+  SqliteSaleRepository,
+  SqlitePurchaseRepository,
+  SqliteContactRepository,
+  SqliteAlertRepository,
+  SqliteSettingsRepository,
+} from '../src/core/infrastructure/repositories';
+import { getCompanyContext } from '../src/utils/db/companyContext';
 
 // Use Cases
 import { GetProductsWithStockUseCase } from '../src/core/application/use-cases/catalog/GetProductsWithStockUseCase';
@@ -30,7 +32,7 @@ async function verifyAll() {
 
   // 2. Catálogo de Productos (Use Case & Repo)
   console.log('\n[2/9] Verificando Módulo Catálogo (GetProductsWithStockUseCase)...');
-  const prodRepo = new SupabaseProductRepository();
+  const prodRepo = new SqliteProductRepository();
   const getProductsUseCase = new GetProductsWithStockUseCase(prodRepo);
   const products = await getProductsUseCase.execute(context.companyId);
   console.log(`✓ Catálogo cargado con ${products.length} productos.`);
@@ -40,7 +42,7 @@ async function verifyAll() {
 
   // 3. Inventario y Kardex (Use Cases & Repo)
   console.log('\n[3/9] Verificando Módulo Inventario & Kardex...');
-  const invRepo = new SupabaseInventoryRepository();
+  const invRepo = new SqliteInventoryRepository();
   const getBalanceUseCase = new GetInventoryBalanceUseCase(invRepo);
   const getKardexUseCase = new GetKardexUseCase(invRepo);
   const balances = await getBalanceUseCase.execute(context.companyId);
@@ -50,7 +52,7 @@ async function verifyAll() {
 
   // 4. Pedidos y Reservas
   console.log('\n[4/9] Verificando Módulo Pedidos...');
-  const orderRepo = new SupabaseOrderRepository();
+  const orderRepo = new SqliteOrderRepository();
   const orders = await orderRepo.findOrders(context.companyId);
   console.log(`✓ Pedidos de clientes registrados: ${orders.length} pedidos.`);
   for (const o of orders) {
@@ -59,7 +61,7 @@ async function verifyAll() {
 
   // 5. Ventas y CMV (Use Case & Repo)
   console.log('\n[5/9] Verificando Módulo Ventas...');
-  const saleRepo = new SupabaseSaleRepository();
+  const saleRepo = new SqliteSaleRepository();
   const getSalesUseCase = new GetSalesHistoryUseCase(saleRepo);
   const sales = await getSalesUseCase.execute(context.companyId);
   console.log(`✓ Ventas registradas con CMV y margen: ${sales.length} comprobantes.`);
@@ -69,7 +71,7 @@ async function verifyAll() {
 
   // 6. Compras y Proveedores
   console.log('\n[6/9] Verificando Módulo Compras...');
-  const purchaseRepo = new SupabasePurchaseRepository();
+  const purchaseRepo = new SqlitePurchaseRepository();
   const purchases = await purchaseRepo.findPurchases(context.companyId);
   const suppliersFromPurchases = await purchaseRepo.findSuppliers(context.companyId);
   console.log(`✓ Órdenes de compra: ${purchases.length} órdenes.`);
@@ -77,7 +79,7 @@ async function verifyAll() {
 
   // 7. Contactos (Use Case & Repo)
   console.log('\n[7/9] Verificando Directorio de Contactos...');
-  const contactRepo = new SupabaseContactRepository();
+  const contactRepo = new SqliteContactRepository();
   const getContactsUseCase = new GetContactsUseCase(contactRepo);
   const customers = await getContactsUseCase.executeCustomers(context.companyId);
   const suppliers = await getContactsUseCase.executeSuppliers(context.companyId);
@@ -86,7 +88,7 @@ async function verifyAll() {
 
   // 8. Alertas del Sistema y Exportación (Use Cases & Repo)
   console.log('\n[8/9] Verificando Centro de Alertas y Reportes...');
-  const alertRepo = new SupabaseAlertRepository();
+  const alertRepo = new SqliteAlertRepository();
   const getAlertsUseCase = new GetSystemAlertsUseCase(alertRepo);
   const exportUseCase = new ExportInventoryReportUseCase(alertRepo);
   const alerts = await getAlertsUseCase.execute(context.companyId);
@@ -98,7 +100,7 @@ async function verifyAll() {
 
   // 9. Configuración del Sistema (Use Case & Repo)
   console.log('\n[9/9] Verificando Configuración y Depósitos...');
-  const settingsRepo = new SupabaseSettingsRepository();
+  const settingsRepo = new SqliteSettingsRepository();
   const getSettingsUseCase = new GetCompanySettingsUseCase(settingsRepo);
   const settings = await getSettingsUseCase.execute();
   console.log(`✓ Empresa: "${settings.company.name}" (Moneda: ${settings.company.primaryCurrency})`);

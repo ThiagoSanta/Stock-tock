@@ -3,8 +3,7 @@ import { ShoppingBag, Plus } from 'lucide-react';
 import { PageHeader, Button } from '@/presentation/components/ui';
 import { Order, OrderStatus } from '@/core/domain/orders/types';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
-import { SupabaseOrderRepository } from '@/core/infrastructure/repositories/SupabaseOrderRepository';
-import { SupabaseProductRepository } from '@/core/infrastructure/repositories/SupabaseProductRepository';
+import { SqliteOrderRepository, SqliteProductRepository } from '@/core/infrastructure/repositories';
 import { CreateOrderUseCase } from '@/core/application/use-cases/orders/CreateOrderUseCase';
 import { ConfirmOrderUseCase } from '@/core/application/use-cases/orders/ConfirmOrderUseCase';
 import { DispatchOrderUseCase } from '@/core/application/use-cases/orders/DispatchOrderUseCase';
@@ -24,8 +23,8 @@ export function OrdersPage() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
 
-  const orderRepo = useMemo(() => new SupabaseOrderRepository(), []);
-  const productRepo = useMemo(() => new SupabaseProductRepository(), []);
+  const orderRepo = useMemo(() => new SqliteOrderRepository(), []);
+  const productRepo = useMemo(() => new SqliteProductRepository(), []);
 
   const createOrderUseCase = useMemo(() => new CreateOrderUseCase(orderRepo), [orderRepo]);
   const confirmOrderUseCase = useMemo(() => new ConfirmOrderUseCase(orderRepo), [orderRepo]);

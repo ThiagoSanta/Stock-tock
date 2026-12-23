@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, DollarSign, Printer, CheckCircle2, Building2, Truck, Banknote, Loader2 } from 'lucide-react';
 import { SupplierWithMetrics } from '@/core/domain/contacts/types';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid, now } from '@/utils/db/database';
 
 interface SupplierPaymentModalProps {
   isOpen: boolean;
@@ -44,21 +44,23 @@ export function SupplierPaymentModal({
     setError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
       const orderNumber = `OP-${Math.floor(100000 + Math.random() * 900000)}`;
 
-      const { error: insertErr } = await supabase.from('supplier_payments').insert({
-        company_id: supplier.companyId,
-        supplier_id: supplier.id,
-        payment_order_number: orderNumber,
-        amount: numAmount,
-        payment_method: paymentMethod,
-        notes: notes.trim() || null,
-      });
-
-      if (insertErr) {
-        throw new Error(insertErr.message);
-      }
+      await db.execute(
+        `INSERT INTO supplier_payments (id, company_id, supplier_id, payment_order_number, amount, payment_method, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uuid(),
+          supplier.companyId,
+          supplier.id,
+          orderNumber,
+          numAmount,
+          paymentMethod,
+          notes.trim() || null,
+          now(),
+        ]
+      );
 
       setOrderGenerated({
         orderNumber,

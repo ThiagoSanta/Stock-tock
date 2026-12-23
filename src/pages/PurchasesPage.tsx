@@ -3,8 +3,7 @@ import { Truck, Plus, ArrowUpDown } from 'lucide-react';
 import { PageHeader, Button } from '@/presentation/components/ui';
 import { Purchase, Supplier, PurchaseStatus } from '@/core/domain/purchases/types';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
-import { SupabasePurchaseRepository } from '@/core/infrastructure/repositories/SupabasePurchaseRepository';
-import { SupabaseProductRepository } from '@/core/infrastructure/repositories/SupabaseProductRepository';
+import { SqlitePurchaseRepository, SqliteProductRepository } from '@/core/infrastructure/repositories';
 import { CreatePurchaseUseCase } from '@/core/application/use-cases/purchases/CreatePurchaseUseCase';
 import { ReceivePurchaseUseCase } from '@/core/application/use-cases/purchases/ReceivePurchaseUseCase';
 import { PurchaseTable } from '@/presentation/modules/purchases/PurchaseTable';
@@ -25,8 +24,8 @@ export function PurchasesPage() {
   const [isCostComparisonOpen, setIsCostComparisonOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'ALL' | PurchaseStatus>('ALL');
 
-  const purchaseRepo = useMemo(() => new SupabasePurchaseRepository(), []);
-  const productRepo = useMemo(() => new SupabaseProductRepository(), []);
+  const purchaseRepo = useMemo(() => new SqlitePurchaseRepository(), []);
+  const productRepo = useMemo(() => new SqliteProductRepository(), []);
 
   const createPurchaseUseCase = useMemo(() => new CreatePurchaseUseCase(purchaseRepo), [purchaseRepo]);
   const receivePurchaseUseCase = useMemo(() => new ReceivePurchaseUseCase(purchaseRepo), [purchaseRepo]);

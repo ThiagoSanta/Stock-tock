@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
-import { X, PackagePlus } from 'lucide-react';
-import { CreateProductWithStockDTO } from '@/core/application/ports/IProductRepository';
+import React, { useState, useEffect } from 'react';
+import { X, PackagePlus, Pencil } from 'lucide-react';
+import { CreateProductWithStockDTO, ProductWithStock } from '@/core/application/ports/IProductRepository';
 
 interface ProductModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (data: Omit<CreateProductWithStockDTO, 'companyId'>) => Promise<void>;
+  productToEdit?: ProductWithStock | null;
 }
 
-export function ProductModal({ isOpen, onClose, onSave }: ProductModalProps) {
+export function ProductModal({ isOpen, onClose, onSave, productToEdit }: ProductModalProps) {
+  const isEditMode = !!productToEdit;
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [barcode, setBarcode] = useState('');
@@ -22,6 +24,36 @@ export function ProductModal({ isOpen, onClose, onSave }: ProductModalProps) {
   const [storageLocation, setStorageLocation] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (productToEdit) {
+      setName(productToEdit.name);
+      setSku(productToEdit.sku);
+      setBarcode(productToEdit.barcode ?? '');
+      setUnitOfMeasure(productToEdit.unitOfMeasure);
+      setCostPrice(String(productToEdit.costPrice ?? 0));
+      setSalePrice(String(productToEdit.salePrice ?? 0));
+      setWholesalePrice(productToEdit.wholesalePrice ? String(productToEdit.wholesalePrice) : '0');
+      setSpecialPrice(productToEdit.specialPrice ? String(productToEdit.specialPrice) : '0');
+      setMinStockAlert(String(productToEdit.minStockAlert ?? 0));
+      setStorageLocation(productToEdit.storageLocation ?? '');
+      setInitialStock('0');
+    } else {
+      setName('');
+      setSku('');
+      setBarcode('');
+      setUnitOfMeasure('UNIDAD');
+      setCostPrice('0');
+      setSalePrice('0');
+      setWholesalePrice('0');
+      setSpecialPrice('0');
+      setInitialStock('0');
+      setMinStockAlert('5');
+      setStorageLocation('');
+    }
+  }, [isOpen, productToEdit]);
 
   if (!isOpen) return null;
 
@@ -86,19 +118,19 @@ export function ProductModal({ isOpen, onClose, onSave }: ProductModalProps) {
               aria-hidden="true"
               className="w-6 h-6 rounded bg-zinc-900 text-white flex items-center justify-center"
             >
-              <PackagePlus className="w-3.5 h-3.5" />
+              {isEditMode ? <Pencil className="w-3.5 h-3.5" /> : <PackagePlus className="w-3.5 h-3.5" />}
             </div>
             <h3
               id="product-modal-title"
               className="text-xs font-bold text-zinc-900 dark:text-zinc-100 uppercase tracking-wider"
             >
-              Nuevo Producto
+              {isEditMode ? 'Editar Producto' : 'Nuevo Producto'}
             </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Cerrar ventana de nuevo producto"
+            aria-label={isEditMode ? 'Cerrar ventana de edición de producto' : 'Cerrar ventana de nuevo producto'}
             className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 p-1.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-zinc-900"
           >
             <X className="w-4 h-4" aria-hidden="true" />
@@ -278,22 +310,24 @@ export function ProductModal({ isOpen, onClose, onSave }: ProductModalProps) {
             </div>
           </div>
 
-          <div className="p-3 rounded bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
-            <label htmlFor="prod-initial-stock" className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-1">
-              Stock Físico Inicial a Ingresar
-            </label>
-            <input
-              id="prod-initial-stock"
-              type="number"
-              min="0"
-              value={initialStock}
-              onChange={(e) => setInitialStock(e.target.value)}
-              className="w-full h-8 px-2.5 rounded bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900"
-            />
-            <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-1 font-medium">
-              Genera movimiento auditado INGRESO_AJUSTE en Kardex.
-            </p>
-          </div>
+          {!isEditMode && (
+            <div className="p-3 rounded bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+              <label htmlFor="prod-initial-stock" className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-1">
+                Stock Físico Inicial a Ingresar
+              </label>
+              <input
+                id="prod-initial-stock"
+                type="number"
+                min="0"
+                value={initialStock}
+                onChange={(e) => setInitialStock(e.target.value)}
+                className="w-full h-8 px-2.5 rounded bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900"
+              />
+              <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-1 font-medium">
+                Genera movimiento auditado INGRESO_AJUSTE en Kardex.
+              </p>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
             <button
@@ -309,7 +343,7 @@ export function ProductModal({ isOpen, onClose, onSave }: ProductModalProps) {
               disabled={loading}
               className="h-8 px-4 rounded bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950 active:bg-zinc-950 text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs focus-visible:ring-2 focus-visible:ring-zinc-900"
             >
-              {loading ? 'Guardando...' : 'Crear Producto'}
+              {loading ? 'Guardando...' : isEditMode ? 'Guardar Cambios' : 'Crear Producto'}
             </button>
           </div>
         </form>

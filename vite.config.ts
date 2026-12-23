@@ -12,9 +12,12 @@ export default defineConfig({
     },
   },
   server: {
-    port: 3000,
+    port: 5173,
     open: false,
+    strictPort: true,
   },
+  // Necesario para que Tauri pueda comunicarse con la webview
+  envPrefix: ['VITE_'],
   build: {
     target: 'esnext',
     cssCodeSplit: true,
@@ -29,8 +32,8 @@ export default defineConfig({
             ) {
               return 'vendor-react';
             }
-            if (id.includes('@supabase')) {
-              return 'vendor-supabase';
+            if (id.includes('@tauri-apps')) {
+              return 'vendor-tauri';
             }
             if (id.includes('lucide-react')) {
               return 'vendor-icons';

@@ -10,7 +10,7 @@ import {
   Loader2,
   FileCheck,
 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, withTransaction } from '@/utils/db/database';
 
 interface BackupManagerProps {
   companyId: string;
@@ -36,64 +36,62 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
     setDownloading(true);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
+
+      const selectChildRows = async (table: string, fkCol: string, ids: string[]) => {
+        if (ids.length === 0) return [];
+        const placeholders = ids.map(() => '?').join(',');
+        return db.select<any[]>(`SELECT * FROM ${table} WHERE ${fkCol} IN (${placeholders})`, ids);
+      };
 
       // Tablas principales de la empresa
       const [
-        companiesRes,
-        warehousesRes,
-        categoriesRes,
-        productsRes,
-        stockRes,
-        movementsRes,
-        customersRes,
-        suppliersRes,
-        salesRes,
-        purchasesRes,
-        ordersRes,
-        paymentsRes,
-        cashMovementsRes,
-        cashShiftsRes,
-        stockLotsRes,
-        supplierPaymentsRes,
+        companies,
+        warehouses,
+        categories,
+        products,
+        inventoryStock,
+        stockMovements,
+        customers,
+        suppliers,
+        sales,
+        purchases,
+        orders,
+        customerPayments,
+        cashMovements,
+        cashShifts,
+        stockLots,
+        supplierPayments,
       ] = await Promise.all([
-        supabase.from('companies').select('*').eq('id', companyId),
-        supabase.from('warehouses').select('*').eq('company_id', companyId),
-        supabase.from('categories').select('*').eq('company_id', companyId),
-        supabase.from('products').select('*').eq('company_id', companyId),
-        supabase.from('inventory_stock').select('*').eq('company_id', companyId),
-        supabase.from('stock_movements').select('*').eq('company_id', companyId),
-        supabase.from('customers').select('*').eq('company_id', companyId),
-        supabase.from('suppliers').select('*').eq('company_id', companyId),
-        supabase.from('sales').select('*').eq('company_id', companyId),
-        supabase.from('purchases').select('*').eq('company_id', companyId),
-        supabase.from('orders').select('*').eq('company_id', companyId),
-        supabase.from('customer_payments').select('*').eq('company_id', companyId),
-        supabase.from('cash_movements').select('*').eq('company_id', companyId),
-        supabase.from('cash_shifts').select('*').eq('company_id', companyId),
-        supabase.from('stock_lots').select('*').eq('company_id', companyId),
-        supabase.from('supplier_payments').select('*').eq('company_id', companyId),
+        db.select<any[]>('SELECT * FROM companies WHERE id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM warehouses WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM categories WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM products WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM inventory_stock WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM stock_movements WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM customers WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM suppliers WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM sales WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM purchases WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM orders WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM customer_payments WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM cash_movements WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM cash_shifts WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM stock_lots WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM supplier_payments WHERE company_id = ?', [companyId]),
       ]);
 
-      const productIds = (productsRes.data || []).map((p: any) => p.id);
-      const saleIds = (salesRes.data || []).map((s: any) => s.id);
-      const purchaseIds = (purchasesRes.data || []).map((p: any) => p.id);
-      const orderIds = (ordersRes.data || []).map((o: any) => o.id);
+      const productIds = (products || []).map((p: any) => p.id);
+      const saleIds = (sales || []).map((s: any) => s.id);
+      const purchaseIds = (purchases || []).map((p: any) => p.id);
+      const orderIds = (orders || []).map((o: any) => o.id);
 
       // Tablas hijas filtradas
-      const [variantsRes, saleItemsRes, purchaseItemsRes, orderItemsRes] = await Promise.all([
-        productIds.length > 0
-          ? supabase.from('product_variants').select('*').in('product_id', productIds)
-          : Promise.resolve({ data: [] }),
-        saleIds.length > 0
-          ? supabase.from('sale_items').select('*').in('sale_id', saleIds)
-          : Promise.resolve({ data: [] }),
-        purchaseIds.length > 0
-          ? supabase.from('purchase_items').select('*').in('purchase_id', purchaseIds)
-          : Promise.resolve({ data: [] }),
-        orderIds.length > 0
-          ? supabase.from('order_items').select('*').in('order_id', orderIds)
-          : Promise.resolve({ data: [] }),
+      const [productVariants, saleItems, purchaseItems, orderItems] = await Promise.all([
+        selectChildRows('product_variants', 'product_id', productIds),
+        selectChildRows('sale_items', 'sale_id', saleIds),
+        selectChildRows('purchase_items', 'purchase_id', purchaseIds),
+        selectChildRows('order_items', 'order_id', orderIds),
       ]);
 
       const backupData = {
@@ -104,35 +102,35 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
           companyName,
           exportedAt: new Date().toISOString(),
           recordCounts: {
-            products: productsRes.data?.length || 0,
-            stockMovements: movementsRes.data?.length || 0,
-            sales: salesRes.data?.length || 0,
-            customers: customersRes.data?.length || 0,
-            suppliers: suppliersRes.data?.length || 0,
-            payments: paymentsRes.data?.length || 0,
+            products: products?.length || 0,
+            stockMovements: stockMovements?.length || 0,
+            sales: sales?.length || 0,
+            customers: customers?.length || 0,
+            suppliers: suppliers?.length || 0,
+            payments: customerPayments?.length || 0,
           },
         },
         database: {
-          companies: companiesRes.data || [],
-          warehouses: warehousesRes.data || [],
-          categories: categoriesRes.data || [],
-          products: productsRes.data || [],
-          productVariants: variantsRes.data || [],
-          inventoryStock: stockRes.data || [],
-          stockMovements: movementsRes.data || [],
-          customers: customersRes.data || [],
-          customerPayments: paymentsRes.data || [],
-          suppliers: suppliersRes.data || [],
-          sales: salesRes.data || [],
-          saleItems: saleItemsRes.data || [],
-          purchases: purchasesRes.data || [],
-          purchaseItems: purchaseItemsRes.data || [],
-          orders: ordersRes.data || [],
-          orderItems: orderItemsRes.data || [],
-          cashMovements: cashMovementsRes.data || [],
-          cashShifts: cashShiftsRes.data || [],
-          stockLots: stockLotsRes.data || [],
-          supplierPayments: supplierPaymentsRes.data || [],
+          companies: companies || [],
+          warehouses: warehouses || [],
+          categories: categories || [],
+          products: products || [],
+          productVariants: productVariants || [],
+          inventoryStock: inventoryStock || [],
+          stockMovements: stockMovements || [],
+          customers: customers || [],
+          customerPayments: customerPayments || [],
+          suppliers: suppliers || [],
+          sales: sales || [],
+          saleItems: saleItems || [],
+          purchases: purchases || [],
+          purchaseItems: purchaseItems || [],
+          orders: orders || [],
+          orderItems: orderItems || [],
+          cashMovements: cashMovements || [],
+          cashShifts: cashShifts || [],
+          stockLots: stockLots || [],
+          supplierPayments: supplierPayments || [],
         },
       };
 
@@ -191,53 +189,63 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
     setRestoreSuccess(null);
 
     try {
-      const supabase = createClient();
-      const db = restoreData.database;
+      const data = restoreData.database;
 
       if (restoreData.meta?.companyId && restoreData.meta.companyId !== companyId) {
         throw new Error('El respaldo pertenece a otra empresa y no puede restaurarse aquí.');
       }
 
-      const upsertTable = async (table: string, rows: any[] | undefined) => {
-        if (!rows || rows.length === 0) return;
-        const { error } = await supabase.from(table).upsert(rows, { onConflict: 'id' });
-        if (error) {
-          throw new Error(`Error restaurando ${table}: ${error.message}`);
-        }
-      };
+      // Omitir columnas generadas antes de insertar
+      const cleanStock = (data.inventoryStock || []).map(({ available_stock: _a, ...rest }: any) => rest);
+      const cleanSales = (data.sales || []).map(({ estimated_gross_margin: _m, ...rest }: any) => rest);
 
-      // Omitir columnas GENERATED ALWAYS antes de upsert
-      const cleanStock = (db.inventoryStock || []).map(({ available_stock: _a, ...rest }: any) => rest);
-      const cleanSales = (db.sales || []).map(({ estimated_gross_margin: _m, ...rest }: any) => rest);
+      await withTransaction(async (db) => {
+        const upsertTable = async (table: string, rows: any[] | undefined) => {
+          if (!rows || rows.length === 0) return;
+          for (const row of rows) {
+            const cols = Object.keys(row);
+            if (cols.length === 0) continue;
+            const placeholders = cols.map(() => '?').join(',');
+            const updateClause = cols
+              .filter((c) => c !== 'id')
+              .map((c) => `${c} = excluded.${c}`)
+              .join(', ');
+            const sql = updateClause
+              ? `INSERT INTO ${table} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updateClause}`
+              : `INSERT OR IGNORE INTO ${table} (${cols.join(',')}) VALUES (${placeholders})`;
+            await db.execute(sql, cols.map((c) => row[c]));
+          }
+        };
 
-      // Upsert en orden de dependencias
-      await upsertTable('categories', db.categories);
-      await upsertTable('products', db.products);
-      await upsertTable('product_variants', db.productVariants);
-      await upsertTable('inventory_stock', cleanStock);
-      await upsertTable('customers', db.customers);
-      await upsertTable('customer_payments', db.customerPayments);
-      await upsertTable('suppliers', db.suppliers);
-      await upsertTable('orders', db.orders);
-      await upsertTable('order_items', db.orderItems);
-      await upsertTable('purchases', db.purchases);
-      await upsertTable('purchase_items', db.purchaseItems);
-      await upsertTable('sales', cleanSales);
-      await upsertTable('sale_items', db.saleItems);
-      await upsertTable('stock_movements', db.stockMovements);
-      await upsertTable('cash_movements', db.cashMovements);
-      await upsertTable('cash_shifts', db.cashShifts);
-      await upsertTable('stock_lots', db.stockLots);
-      await upsertTable('supplier_payments', db.supplierPayments);
+        // Upsert en orden de dependencias
+        await upsertTable('categories', data.categories);
+        await upsertTable('products', data.products);
+        await upsertTable('product_variants', data.productVariants);
+        await upsertTable('inventory_stock', cleanStock);
+        await upsertTable('customers', data.customers);
+        await upsertTable('customer_payments', data.customerPayments);
+        await upsertTable('suppliers', data.suppliers);
+        await upsertTable('orders', data.orders);
+        await upsertTable('order_items', data.orderItems);
+        await upsertTable('purchases', data.purchases);
+        await upsertTable('purchase_items', data.purchaseItems);
+        await upsertTable('sales', cleanSales);
+        await upsertTable('sale_items', data.saleItems);
+        await upsertTable('stock_movements', data.stockMovements);
+        await upsertTable('cash_movements', data.cashMovements);
+        await upsertTable('cash_shifts', data.cashShifts);
+        await upsertTable('stock_lots', data.stockLots);
+        await upsertTable('supplier_payments', data.supplierPayments);
+      });
 
       setRestoreSuccess(
-        `Restauración completada con éxito. Se importaron ${db.products?.length || 0} productos, ${db.sales?.length || 0} ventas y ${db.customers?.length || 0} clientes.`
+        `Restauración completada con éxito. Se importaron ${data.products?.length || 0} productos, ${data.sales?.length || 0} ventas y ${data.customers?.length || 0} clientes.`
       );
       setRestoreData(null);
       setRestoreFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     } catch (err: any) {
-      setRestoreError(err?.message || 'Error al restaurar los datos en Supabase.');
+      setRestoreError(err?.message || 'Error al restaurar los datos en SQLite.');
     } finally {
       setRestoring(false);
     }

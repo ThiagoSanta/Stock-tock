@@ -10,7 +10,7 @@ import {
   Loader2,
   Receipt,
 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid, now } from '@/utils/db/database';
 
 export interface CashMovement {
   id: string;
@@ -91,31 +91,40 @@ export function CashMovementModal({
     setError(null);
 
     try {
-      const supabase = createClient();
+      const db = await getDb();
       const voucherNumber = `MOV-${Math.floor(100000 + Math.random() * 900000)}`;
       const activeCategoryList = movementType === 'EGRESO' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
       const catObj = activeCategoryList.find((c) => c.id === category);
       const categoryLabel = catObj?.label || category;
+      const trimmedDesc = description.trim();
+      const respName = responsibleName.trim() || 'Caja Mostrador';
 
-      const { error: insertErr } = await supabase.from('cash_movements').insert({
-        company_id: companyId,
-        movement_type: movementType,
-        category,
-        amount: numAmount,
-        description: description.trim(),
-        voucher_number: voucherNumber,
-        responsible_name: responsibleName.trim() || 'Caja Mostrador',
-      });
-
-      if (insertErr) throw new Error(insertErr.message);
+      await db.execute(
+        `INSERT INTO cash_movements
+           (id, company_id, type, movement_type, category, amount, concept, description, voucher_number, responsible_name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uuid(),
+          companyId,
+          movementType,
+          movementType,
+          category,
+          numAmount,
+          trimmedDesc,
+          trimmedDesc,
+          voucherNumber,
+          respName,
+          now(),
+        ]
+      );
 
       setReceiptGenerated({
         voucherNumber,
         type: movementType,
         categoryLabel,
         amount: numAmount,
-        description: description.trim(),
-        responsibleName: responsibleName.trim() || 'Caja Mostrador',
+        description: trimmedDesc,
+        responsibleName: respName,
         date: new Date().toLocaleString('es-AR'),
       });
 

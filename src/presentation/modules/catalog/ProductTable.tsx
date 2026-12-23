@@ -1,6 +1,6 @@
 import React from 'react';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
-import { AlertTriangle, CheckCircle, PackageX, MapPin, Layers, Lock } from 'lucide-react';
+import { AlertTriangle, CheckCircle, PackageX, MapPin, Layers, Lock, Pencil } from 'lucide-react';
 import { useUserRole } from '@/utils/security/UserRoleContext';
 import { DataTable, Badge, Button } from '@/presentation/components/ui';
 
@@ -8,9 +8,10 @@ interface ProductTableProps {
   products: ProductWithStock[];
   loading: boolean;
   onOpenLots?: (product: ProductWithStock) => void;
+  onEditProduct?: (product: ProductWithStock) => void;
 }
 
-export function ProductTable({ products, loading, onOpenLots }: ProductTableProps) {
+export function ProductTable({ products, loading, onOpenLots, onEditProduct }: ProductTableProps) {
   const { permissions } = useUserRole();
 
   return (
@@ -35,7 +36,7 @@ export function ProductTable({ products, loading, onOpenLots }: ProductTableProp
           <th scope="col" className="py-2.5 px-3 text-center">Disponible</th>
           <th scope="col" className="py-2.5 px-3 text-center">Mínimo</th>
           <th scope="col" className="py-2.5 px-3 text-center">Estado</th>
-          <th scope="col" className="py-2.5 px-3 text-center">Lotes</th>
+          <th scope="col" className="py-2.5 px-3 text-center">Acciones</th>
         </tr>
       </thead>
       <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
@@ -116,17 +117,30 @@ export function ProductTable({ products, loading, onOpenLots }: ProductTableProp
                 </Badge>
               </td>
               <td className="py-2.5 px-3 text-center">
-                {onOpenLots && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onOpenLots(item)}
-                    title="Gestionar lotes y vencimientos FIFO"
-                    leftIcon={<Layers className="w-3 h-3 text-zinc-500 dark:text-zinc-400" />}
-                  >
-                    Lotes
-                  </Button>
-                )}
+                <div className="inline-flex items-center justify-center gap-1.5">
+                  {onEditProduct && permissions.canEditPrices && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onEditProduct(item)}
+                      title="Editar producto y precios de venta"
+                      leftIcon={<Pencil className="w-3 h-3 text-zinc-500 dark:text-zinc-400" />}
+                    >
+                      Editar
+                    </Button>
+                  )}
+                  {onOpenLots && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onOpenLots(item)}
+                      title="Gestionar lotes y vencimientos FIFO"
+                      leftIcon={<Layers className="w-3 h-3 text-zinc-500 dark:text-zinc-400" />}
+                    >
+                      Lotes
+                    </Button>
+                  )}
+                </div>
               </td>
             </tr>
           );

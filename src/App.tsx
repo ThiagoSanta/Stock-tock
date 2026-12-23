@@ -51,7 +51,7 @@ function RequirePermission({
 }
 
 function AuthGate() {
-  const { session, loading } = useAuth();
+  const { user, membership, loading } = useAuth();
 
   if (loading) {
     return (
@@ -61,7 +61,8 @@ function AuthGate() {
     );
   }
 
-  if (!session) {
+  // En modo local siempre hay membresía (empresa desde SQLite)
+  if (!membership) {
     return <LoginPage />;
   }
 
@@ -106,13 +107,54 @@ function AuthGate() {
   );
 }
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Error inesperado' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 p-6 font-sans">
+          <div className="max-w-md w-full rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-6 text-center space-y-3 shadow-lg">
+            <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+              Ocurrió un error al iniciar la vista
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 break-words">
+              {this.state.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold cursor-pointer"
+            >
+              Recargar aplicación
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   return (
-    <ThemeProvider>
-      <AuthProvider>
-        <AuthGate />
-      </AuthProvider>
-    </ThemeProvider>
+    <AppErrorBoundary>
+      <ThemeProvider>
+        <AuthProvider>
+          <AuthGate />
+        </AuthProvider>
+      </ThemeProvider>
+    </AppErrorBoundary>
   );
 }
 

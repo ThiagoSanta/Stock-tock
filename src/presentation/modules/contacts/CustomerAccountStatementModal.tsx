@@ -10,7 +10,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { CustomerWithMetrics } from '@/core/domain/contacts/types';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 
 interface AccountMovement {
   id: string;
@@ -49,24 +49,25 @@ export function CustomerAccountStatementModal({
     async function loadHistory() {
       setLoading(true);
       try {
-        const supabase = createClient();
+        const db = await getDb();
 
         // 1. Obtener ventas a cuenta corriente de este cliente
-        const { data: salesData } = await supabase
-          .from('sales')
-          .select('id, sale_number, total_amount, payment_method, notes, created_at')
-          .eq('company_id', activeCustomer.companyId)
-          .eq('customer_id', activeCustomer.id)
-          .eq('payment_method', 'CUENTA_CORRIENTE')
-          .order('created_at', { ascending: true });
+        const salesData = await db.select<any[]>(
+          `SELECT id, sale_number, total_amount, payment_method, notes, created_at
+           FROM sales
+           WHERE company_id = ? AND customer_id = ? AND payment_method = 'CUENTA_CORRIENTE'
+           ORDER BY created_at ASC`,
+          [activeCustomer.companyId, activeCustomer.id]
+        );
 
         // 2. Obtener pagos/recibos registrados
-        const { data: paymentsData } = await supabase
-          .from('customer_payments')
-          .select('id, receipt_number, amount, payment_method, notes, created_at')
-          .eq('company_id', activeCustomer.companyId)
-          .eq('customer_id', activeCustomer.id)
-          .order('created_at', { ascending: true });
+        const paymentsData = await db.select<any[]>(
+          `SELECT id, receipt_number, amount, payment_method, notes, created_at
+           FROM customer_payments
+           WHERE company_id = ? AND customer_id = ?
+           ORDER BY created_at ASC`,
+          [activeCustomer.companyId, activeCustomer.id]
+        );
 
         // 3. Unificar y ordenar cronológicamente
         const rawList: Array<{

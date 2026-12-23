@@ -16,7 +16,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { SaleWithDetails } from '@/core/application/ports/ISaleRepository';
-import { createClient } from '@/utils/supabase/client';
+import { getDb, uuid } from '@/utils/db/database';
 import { CashShift } from './CashShiftOpenModal';
 
 interface CashShiftModalProps {
@@ -89,48 +89,54 @@ export function CashShiftModal({
     let isMounted = true;
     async function loadDayMovements() {
       try {
-        const supabase = createClient();
+        const db = await getDb();
 
         // 1. Egresos e ingresos manuales
-        const { data: movs } = await supabase
-          .from('cash_movements')
-          .select('id, movement_type, category, amount, description, responsible_name, created_at')
-          .eq('company_id', companyId);
+        const movs = await db.select<any[]>(
+          `SELECT id, movement_type, type, category, amount, description, concept, responsible_name, created_at
+           FROM cash_movements WHERE company_id = ?`,
+          [companyId]
+        );
 
         const filteredMovs = (movs || []).filter((m: any) => {
           try {
             return formatLocalDate(new Date(m.created_at)) === selectedDate;
           } catch {
-            return m.created_at.slice(0, 10) === selectedDate;
+            return String(m.created_at || '').slice(0, 10) === selectedDate;
           }
         });
 
         // 2. Cobranzas en efectivo de clientes
-        const { data: pays } = await supabase
-          .from('customer_payments')
-          .select('id, amount, payment_method, receipt_number, created_at')
-          .eq('company_id', companyId)
-          .eq('payment_method', 'EFECTIVO');
+        const pays = await db.select<any[]>(
+          `SELECT id, amount, payment_method, receipt_number, created_at
+           FROM customer_payments WHERE company_id = ? AND payment_method = 'EFECTIVO'`,
+          [companyId]
+        );
 
         const filteredPays = (pays || []).filter((p: any) => {
           try {
             return formatLocalDate(new Date(p.created_at)) === selectedDate;
           } catch {
-            return p.created_at.slice(0, 10) === selectedDate;
+            return String(p.created_at || '').slice(0, 10) === selectedDate;
           }
         });
 
         if (isMounted) {
           setCashMovements(
             filteredMovs.map((m: any) => ({
-              ...m,
+              id: m.id,
+              movement_type: m.movement_type || m.type || 'EGRESO',
+              category: m.category || 'VARIOS',
               amount: Number(m.amount || 0),
+              description: m.description || m.concept || '',
+              responsible_name: m.responsible_name ?? undefined,
             }))
           );
           setCashPayments(
             filteredPays.map((p: any) => ({
-              ...p,
+              id: p.id,
               amount: Number(p.amount || 0),
+              receipt_number: p.receipt_number || `REC-${String(p.id).slice(0, 6)}`,
             }))
           );
         }
@@ -203,38 +209,60 @@ export function CashShiftModal({
   const handleConfirmCloseShift = async () => {
     setClosingShift(true);
     try {
-      const supabase = createClient();
-      const now = new Date().toISOString();
+      const db = await getDb();
+      const closedAt = new Date().toISOString();
 
       if (activeShift) {
         // Actualizar turno existente
-        await supabase
-          .from('cash_shifts')
-          .update({
-            status: 'CERRADO',
-            initial_cash: numInitialCash,
-            counted_cash: numCountedCash,
-            expected_cash: expectedCashInDrawer,
-            cash_difference: cashDifference,
-            notes: closingNotes.trim() || activeShift.notes || null,
-            closed_at: now,
-          })
-          .eq('id', activeShift.id);
+        await db.execute(
+          `UPDATE cash_shifts
+           SET status = 'CERRADO',
+               initial_cash = ?,
+               opening_balance = ?,
+               counted_cash = ?,
+               counted_balance = ?,
+               expected_cash = ?,
+               expected_balance = ?,
+               cash_difference = ?,
+               notes = ?,
+               closed_at = ?
+           WHERE id = ?`,
+          [
+            numInitialCash,
+            numInitialCash,
+            numCountedCash,
+            numCountedCash,
+            expectedCashInDrawer,
+            expectedCashInDrawer,
+            cashDifference,
+            closingNotes.trim() || activeShift.notes || null,
+            closedAt,
+            activeShift.id,
+          ]
+        );
       } else {
         // Asentar cierre diario nuevo
-        await supabase.from('cash_shifts').insert({
-          company_id: companyId,
-          shift_type: 'TURNO_UNICO',
-          cashier_name: 'Caja Mostrador',
-          initial_cash: numInitialCash,
-          counted_cash: numCountedCash,
-          expected_cash: expectedCashInDrawer,
-          cash_difference: cashDifference,
-          status: 'CERRADO',
-          notes: closingNotes.trim() || null,
-          opened_at: now,
-          closed_at: now,
-        });
+        await db.execute(
+          `INSERT INTO cash_shifts
+             (id, company_id, shift_type, cashier_name, initial_cash, opening_balance,
+              counted_cash, counted_balance, expected_cash, expected_balance, cash_difference,
+              status, notes, opened_at, closed_at)
+           VALUES (?, ?, 'TURNO_UNICO', 'Caja Mostrador', ?, ?, ?, ?, ?, ?, ?, 'CERRADO', ?, ?, ?)`,
+          [
+            uuid(),
+            companyId,
+            numInitialCash,
+            numInitialCash,
+            numCountedCash,
+            numCountedCash,
+            expectedCashInDrawer,
+            expectedCashInDrawer,
+            cashDifference,
+            closingNotes.trim() || null,
+            closedAt,
+            closedAt,
+          ]
+        );
       }
 
       setShiftClosedSuccess(true);

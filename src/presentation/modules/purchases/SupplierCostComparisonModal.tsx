@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, TrendingDown, Building2, Search, CheckCircle2, AlertTriangle, ArrowUpDown } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { getDb } from '@/utils/db/database';
 import { ProductWithStock } from '@/core/application/ports/IProductRepository';
 
 interface PurchaseHistoryRecord {
@@ -32,8 +32,6 @@ export function SupplierCostComparisonModal({
   const [loading, setLoading] = useState(false);
   const [searchProduct, setSearchProduct] = useState('');
 
-  const supabase = useMemo(() => createClient(), []);
-
   // Seleccionar primer producto al abrir si no hay ninguno seleccionado
   useEffect(() => {
     if (isOpen && products.length > 0 && !selectedProductId) {
@@ -49,41 +47,30 @@ export function SupplierCostComparisonModal({
     async function fetchPurchaseHistory() {
       setLoading(true);
       try {
-        const { data, error } = await supabase
-          .from('purchase_items')
-          .select(`
-            id,
-            unit_cost,
-            quantity_ordered,
-            purchases (
-              id,
-              purchase_number,
-              created_at,
-              status,
-              supplier_id,
-              suppliers (id, name)
-            )
-          `)
-          .eq('product_id', selectedProductId)
-          .order('id', { ascending: false });
+        const db = await getDb();
+        const data = await db.select<any[]>(
+          `SELECT pi.id, pi.unit_cost, pi.quantity_ordered,
+                  pur.id as purchase_id, pur.purchase_number, pur.created_at as purchase_created_at,
+                  pur.status as purchase_status, pur.supplier_id,
+                  s.name as supplier_name
+           FROM purchase_items pi
+           INNER JOIN purchases pur ON pur.id = pi.purchase_id
+           LEFT JOIN suppliers s ON s.id = pur.supplier_id
+           WHERE pi.product_id = ? AND pur.company_id = ?
+           ORDER BY pur.created_at DESC`,
+          [selectedProductId, companyId]
+        );
 
-        if (error) throw error;
-
-        const records: PurchaseHistoryRecord[] = (data || [])
-          .filter((row: any) => row.purchases)
-          .map((row: any) => ({
-            id: row.id,
-            purchaseNumber: row.purchases.purchase_number || `COM-${row.purchases.id.slice(0, 6)}`,
-            supplierId: row.purchases.supplier_id,
-            supplierName: row.purchases.suppliers?.name || 'Proveedor General',
-            purchaseDate: row.purchases.created_at,
-            unitCost: Number(row.unit_cost || 0),
-            quantityOrdered: Number(row.quantity_ordered || 0),
-            status: row.purchases.status,
-          }));
-
-        // Ordenar por fecha descendente
-        records.sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+        const records: PurchaseHistoryRecord[] = (data || []).map((row: any) => ({
+          id: row.id,
+          purchaseNumber: row.purchase_number || `COM-${String(row.purchase_id).slice(0, 6)}`,
+          supplierId: row.supplier_id,
+          supplierName: row.supplier_name || 'Proveedor General',
+          purchaseDate: row.purchase_created_at,
+          unitCost: Number(row.unit_cost || 0),
+          quantityOrdered: Number(row.quantity_ordered || 0),
+          status: row.purchase_status,
+        }));
 
         if (isMounted) {
           setHistory(records);
