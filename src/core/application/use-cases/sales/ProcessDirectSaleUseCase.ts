@@ -18,11 +18,11 @@ export class ProcessDirectSaleUseCase {
     }
 
     for (const item of dto.items) {
-      if (item.quantity <= 0) {
-        throw new Error(`La cantidad de "${item.productName}" debe ser mayor a 0.`);
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        throw new Error(`La cantidad de "${item.productName}" debe ser un número mayor a 0.`);
       }
-      if (item.unitPrice < 0) {
-        throw new Error(`El precio de "${item.productName}" no puede ser negativo.`);
+      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0) {
+        throw new Error(`El precio de "${item.productName}" no puede ser negativo ni inválido.`);
       }
     }
 

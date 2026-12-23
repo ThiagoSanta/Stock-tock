@@ -1,4 +1,4 @@
-import { getDb, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, nextDocumentNumber, uuid, now } from '@/utils/db/database';
 import { IContactRepository } from '@/core/application/ports/IContactRepository';
 import {
   Customer, CustomerWithMetrics,
@@ -9,30 +9,50 @@ export class SqliteContactRepository implements IContactRepository {
 
   async getCustomers(companyId: string): Promise<CustomerWithMetrics[]> {
     const db = await getDb();
-    const customers = await db.select<any[]>(
-      'SELECT * FROM customers WHERE company_id = ? ORDER BY created_at DESC',
-      [companyId]
-    );
-    const sales = await db.select<any[]>(
-      'SELECT customer_id, total_amount, payment_method, created_at FROM sales WHERE company_id = ? AND customer_id IS NOT NULL',
-      [companyId]
-    );
-    const payments = await db.select<any[]>(
-      'SELECT customer_id, amount FROM customer_payments WHERE company_id = ?',
-      [companyId]
-    );
+    const [customers, salesAgg, returnsAgg, paymentsAgg] = await Promise.all([
+      db.select<any[]>(
+        'SELECT * FROM customers WHERE company_id = ? ORDER BY created_at DESC',
+        [companyId]
+      ),
+      db.select<any[]>(
+        `SELECT customer_id,
+                COUNT(*) as orders_count,
+                COALESCE(SUM(total_amount), 0) as total_spent,
+                COALESCE(SUM(CASE WHEN payment_method = 'CUENTA_CORRIENTE' THEN total_amount ELSE 0 END), 0) as credit_debt,
+                MAX(created_at) as last_purchase
+         FROM sales
+         WHERE company_id = ? AND customer_id IS NOT NULL
+         GROUP BY customer_id`,
+        [companyId]
+      ),
+      db.select<any[]>(
+        `SELECT s.customer_id, COALESCE(SUM(sr.total_refund), 0) as credit_refunds
+         FROM sale_returns sr
+         JOIN sales s ON s.id = sr.sale_id
+         WHERE sr.company_id = ? AND s.customer_id IS NOT NULL AND s.payment_method = 'CUENTA_CORRIENTE'
+         GROUP BY s.customer_id`,
+        [companyId]
+      ),
+      db.select<any[]>(
+        `SELECT customer_id, COALESCE(SUM(amount), 0) as total_paid
+         FROM customer_payments
+         WHERE company_id = ?
+         GROUP BY customer_id`,
+        [companyId]
+      ),
+    ]);
+
+    const salesMap = new Map((salesAgg || []).map((r) => [r.customer_id, r]));
+    const refundsMap = new Map((returnsAgg || []).map((r) => [r.customer_id, Number(r.credit_refunds || 0)]));
+    const paymentsMap = new Map((paymentsAgg || []).map((r) => [r.customer_id, Number(r.total_paid || 0)]));
 
     return (customers || []).map((c) => {
-      const cSales = sales.filter((s) => s.customer_id === c.id);
-      const cPayments = payments.filter((p) => p.customer_id === c.id);
-      const totalSpent = cSales.reduce((a, s) => a + Number(s.total_amount || 0), 0);
-      const totalCreditDebt = cSales
-        .filter((s) => s.payment_method === 'CUENTA_CORRIENTE')
-        .reduce((a, s) => a + Number(s.total_amount || 0), 0);
-      const totalPaid = cPayments.reduce((a, p) => a + Number(p.amount || 0), 0);
-      const lastPurchase = cSales.length > 0
-        ? cSales.sort((a, b) => b.created_at.localeCompare(a.created_at))[0].created_at
-        : undefined;
+      const sAgg = salesMap.get(c.id);
+      const totalSpent = Number(sAgg?.total_spent || 0);
+      const grossCreditDebt = Number(sAgg?.credit_debt || 0);
+      const creditRefunds = refundsMap.get(c.id) || 0;
+      const totalCreditDebt = Math.max(0, grossCreditDebt - creditRefunds);
+      const totalPaid = paymentsMap.get(c.id) || 0;
 
       return {
         id: c.id,
@@ -47,12 +67,12 @@ export class SqliteContactRepository implements IContactRepository {
         priceList: (c.price_list ?? 'MINORISTA') as Customer['priceList'],
         active: c.active === 1,
         createdAt: c.created_at,
-        totalOrdersCount: cSales.length,
+        totalOrdersCount: Number(sAgg?.orders_count || 0),
         totalSpent,
         currentBalance: totalCreditDebt - totalPaid,
         totalCreditDebt,
         totalPaid,
-        lastPurchaseDate: lastPurchase,
+        lastPurchaseDate: sAgg?.last_purchase ?? undefined,
       };
     });
   }
@@ -76,20 +96,24 @@ export class SqliteContactRepository implements IContactRepository {
 
   async updateCustomer(id: string, data: Partial<Customer>): Promise<Customer> {
     const db = await getDb();
-    await db.execute(
-      `UPDATE customers SET
-        name = COALESCE(?, name), tax_id = ?, email = ?, phone = ?,
-        address = ?, notes = ?, active = COALESCE(?, active),
-        credit_limit = COALESCE(?, credit_limit),
-        price_list = COALESCE(?, price_list)
-       WHERE id = ?`,
-      [
-        data.name ?? null, data.taxId ?? null, data.email ?? null,
-        data.phone ?? null, data.address ?? null, data.notes ?? null,
-        data.active !== undefined ? (data.active ? 1 : 0) : null,
-        data.creditLimit ?? null, data.priceList ?? null, id,
-      ]
-    );
+    const fields: string[] = [];
+    const values: any[] = [];
+
+    if (data.name !== undefined) { fields.push('name = ?'); values.push(data.name); }
+    if ('taxId' in data) { fields.push('tax_id = ?'); values.push(data.taxId ?? null); }
+    if ('email' in data) { fields.push('email = ?'); values.push(data.email ?? null); }
+    if ('phone' in data) { fields.push('phone = ?'); values.push(data.phone ?? null); }
+    if ('address' in data) { fields.push('address = ?'); values.push(data.address ?? null); }
+    if ('notes' in data) { fields.push('notes = ?'); values.push(data.notes ?? null); }
+    if (data.active !== undefined) { fields.push('active = ?'); values.push(data.active ? 1 : 0); }
+    if (data.creditLimit !== undefined) { fields.push('credit_limit = ?'); values.push(data.creditLimit); }
+    if (data.priceList !== undefined) { fields.push('price_list = ?'); values.push(data.priceList); }
+
+    if (fields.length > 0) {
+      values.push(id);
+      await db.execute(`UPDATE customers SET ${fields.join(', ')} WHERE id = ?`, values);
+    }
+
     const rows = await db.select<any[]>('SELECT * FROM customers WHERE id = ?', [id]);
     const r = rows[0];
     return {
@@ -114,12 +138,17 @@ export class SqliteContactRepository implements IContactRepository {
     method: string,
     notes?: string
   ): Promise<void> {
-    const db = await getDb();
-    await db.execute(
-      `INSERT INTO customer_payments (id, company_id, customer_id, amount, payment_method, notes)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [uuid(), companyId, customerId, amount, method, notes ?? null]
-    );
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('El monto del cobro debe ser mayor a 0.');
+    }
+    await withTransaction(async (db) => {
+      const receiptNumber = await nextDocumentNumber(db, companyId, 'CUSTOMER_RECEIPT', 'REC');
+      await db.execute(
+        `INSERT INTO customer_payments (id, company_id, customer_id, amount, payment_method, receipt_number, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [uuid(), companyId, customerId, amount, method, receiptNumber, notes ?? null, now()]
+      );
+    });
   }
 
   async getCustomerPayments(companyId: string, customerId: string): Promise<any[]> {
@@ -132,27 +161,37 @@ export class SqliteContactRepository implements IContactRepository {
 
   async getSuppliers(companyId: string): Promise<SupplierWithMetrics[]> {
     const db = await getDb();
-    const suppliers = await db.select<any[]>(
-      'SELECT * FROM suppliers WHERE company_id = ? ORDER BY created_at DESC',
-      [companyId]
-    );
-    const purchases = await db.select<any[]>(
-      'SELECT supplier_id, total_amount, created_at FROM purchases WHERE company_id = ?',
-      [companyId]
-    );
-    const payments = await db.select<any[]>(
-      'SELECT supplier_id, amount FROM supplier_payments WHERE company_id = ?',
-      [companyId]
-    );
+    const [suppliers, purchasesAgg, paymentsAgg] = await Promise.all([
+      db.select<any[]>(
+        'SELECT * FROM suppliers WHERE company_id = ? ORDER BY created_at DESC',
+        [companyId]
+      ),
+      db.select<any[]>(
+        `SELECT supplier_id,
+                COUNT(*) as purchases_count,
+                COALESCE(SUM(CASE WHEN status = 'RECEPCION_TOTAL' THEN total_amount ELSE 0 END), 0) as total_debt,
+                MAX(created_at) as last_order
+         FROM purchases
+         WHERE company_id = ? AND supplier_id IS NOT NULL AND status != 'CANCELADA'
+         GROUP BY supplier_id`,
+        [companyId]
+      ),
+      db.select<any[]>(
+        `SELECT supplier_id, COALESCE(SUM(amount), 0) as total_paid
+         FROM supplier_payments
+         WHERE company_id = ?
+         GROUP BY supplier_id`,
+        [companyId]
+      ),
+    ]);
+
+    const purchMap = new Map((purchasesAgg || []).map((r) => [r.supplier_id, r]));
+    const payMap = new Map((paymentsAgg || []).map((r) => [r.supplier_id, Number(r.total_paid || 0)]));
 
     return (suppliers || []).map((s) => {
-      const sPurchases = purchases.filter((p) => p.supplier_id === s.id);
-      const sPayments = payments.filter((p) => p.supplier_id === s.id);
-      const totalDebt = sPurchases.reduce((a, p) => a + Number(p.total_amount || 0), 0);
-      const totalPaid = sPayments.reduce((a, p) => a + Number(p.amount || 0), 0);
-      const lastOrder = sPurchases.length > 0
-        ? sPurchases.sort((a, b) => b.created_at.localeCompare(a.created_at))[0].created_at
-        : undefined;
+      const pAgg = purchMap.get(s.id);
+      const totalDebt = Number(pAgg?.total_debt || 0);
+      const totalPaid = payMap.get(s.id) || 0;
 
       return {
         id: s.id,
@@ -166,12 +205,12 @@ export class SqliteContactRepository implements IContactRepository {
         notes: s.notes ?? undefined,
         active: s.active === 1,
         createdAt: s.created_at,
-        totalPurchasesCount: sPurchases.length,
+        totalPurchasesCount: Number(pAgg?.purchases_count || 0),
         totalSpent: totalDebt,
         totalDebt,
         totalPaid,
         currentBalance: totalDebt - totalPaid,
-        lastPurchaseDate: lastOrder,
+        lastPurchaseDate: pAgg?.last_order ?? undefined,
       };
     });
   }
@@ -195,18 +234,23 @@ export class SqliteContactRepository implements IContactRepository {
 
   async updateSupplier(id: string, data: Partial<Supplier>): Promise<Supplier> {
     const db = await getDb();
-    await db.execute(
-      `UPDATE suppliers SET
-        name = COALESCE(?, name), tax_id = ?, contact_name = ?, email = ?, phone = ?,
-        address = ?, notes = ?, active = COALESCE(?, active)
-       WHERE id = ?`,
-      [
-        data.name ?? null, data.taxId ?? null, data.contactName ?? null,
-        data.email ?? null, data.phone ?? null, data.address ?? null,
-        data.notes ?? null,
-        data.active !== undefined ? (data.active ? 1 : 0) : null, id,
-      ]
-    );
+    const fields: string[] = [];
+    const values: any[] = [];
+
+    if (data.name !== undefined) { fields.push('name = ?'); values.push(data.name); }
+    if ('taxId' in data) { fields.push('tax_id = ?'); values.push(data.taxId ?? null); }
+    if ('contactName' in data) { fields.push('contact_name = ?'); values.push(data.contactName ?? null); }
+    if ('email' in data) { fields.push('email = ?'); values.push(data.email ?? null); }
+    if ('phone' in data) { fields.push('phone = ?'); values.push(data.phone ?? null); }
+    if ('address' in data) { fields.push('address = ?'); values.push(data.address ?? null); }
+    if ('notes' in data) { fields.push('notes = ?'); values.push(data.notes ?? null); }
+    if (data.active !== undefined) { fields.push('active = ?'); values.push(data.active ? 1 : 0); }
+
+    if (fields.length > 0) {
+      values.push(id);
+      await db.execute(`UPDATE suppliers SET ${fields.join(', ')} WHERE id = ?`, values);
+    }
+
     const rows = await db.select<any[]>('SELECT * FROM suppliers WHERE id = ?', [id]);
     const r = rows[0];
     return {
@@ -229,13 +273,17 @@ export class SqliteContactRepository implements IContactRepository {
     method: string,
     notes?: string
   ): Promise<void> {
-    const db = await getDb();
-    const orderNum = `PAG-${Date.now()}`;
-    await db.execute(
-      `INSERT INTO supplier_payments (id, company_id, supplier_id, payment_order_number, amount, payment_method, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [uuid(), companyId, supplierId, orderNum, amount, method, notes ?? null]
-    );
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('El monto del pago debe ser mayor a 0.');
+    }
+    await withTransaction(async (db) => {
+      const orderNum = await nextDocumentNumber(db, companyId, 'SUPPLIER_PAYMENT', 'PAG');
+      await db.execute(
+        `INSERT INTO supplier_payments (id, company_id, supplier_id, payment_order_number, amount, payment_method, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [uuid(), companyId, supplierId, orderNum, amount, method, notes ?? null, now()]
+      );
+    });
   }
 
   async getSupplierPayments(companyId: string, supplierId: string): Promise<any[]> {

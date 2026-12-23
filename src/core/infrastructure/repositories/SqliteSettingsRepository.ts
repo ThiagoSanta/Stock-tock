@@ -1,4 +1,5 @@
-import { getDb, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, uuid, now } from '@/utils/db/database';
+import { invalidateCompanyContext } from '@/utils/db/companyContext';
 import { ISettingsRepository } from '@/core/application/ports/ISettingsRepository';
 import { CompanySettings, WarehouseSettings } from '@/core/domain/settings/types';
 
@@ -31,13 +32,19 @@ export class SqliteSettingsRepository implements ISettingsRepository {
     data: Partial<Omit<CompanySettings, 'id' | 'updatedAt'>>
   ): Promise<CompanySettings> {
     const db = await getDb();
-    await db.execute(
-      `UPDATE companies SET name = COALESCE(?, name),
-                            tax_id = ?,
-                            logo_url = ?
-       WHERE id = ?`,
-      [data.name ?? null, data.taxId ?? null, data.logoUrl ?? null, id]
-    );
+    const fields: string[] = [];
+    const values: any[] = [];
+
+    if (data.name !== undefined) { fields.push('name = ?'); values.push(data.name); }
+    if ('taxId' in data) { fields.push('tax_id = ?'); values.push(data.taxId ?? null); }
+    if ('logoUrl' in data) { fields.push('logo_url = ?'); values.push(data.logoUrl ?? null); }
+    if (data.primaryCurrency !== undefined) { fields.push('primary_currency = ?'); values.push(data.primaryCurrency); }
+
+    if (fields.length > 0) {
+      values.push(id);
+      await db.execute(`UPDATE companies SET ${fields.join(', ')} WHERE id = ?`, values);
+      invalidateCompanyContext();
+    }
     return this.getCompany(id);
   }
 
@@ -77,11 +84,13 @@ export class SqliteSettingsRepository implements ISettingsRepository {
   }
 
   async setDefaultWarehouse(companyId: string, warehouseId: string): Promise<void> {
-    const db = await getDb();
-    await db.execute('UPDATE warehouses SET is_default = 0 WHERE company_id = ?', [companyId]);
-    await db.execute(
-      'UPDATE warehouses SET is_default = 1 WHERE id = ? AND company_id = ?',
-      [warehouseId, companyId]
-    );
+    await withTransaction(async (db) => {
+      await db.execute('UPDATE warehouses SET is_default = 0 WHERE company_id = ?', [companyId]);
+      await db.execute(
+        'UPDATE warehouses SET is_default = 1 WHERE id = ? AND company_id = ?',
+        [warehouseId, companyId]
+      );
+    });
+    invalidateCompanyContext();
   }
 }

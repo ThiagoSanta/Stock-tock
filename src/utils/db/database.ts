@@ -35,8 +35,11 @@ export async function getDb(): Promise<Database> {
   return _dbPromise;
 }
 
-/** Genera un UUID v4 compatible sin dependencias externas. */
+/** Genera un UUID v4 seguro usando crypto.randomUUID cuando está disponible. */
 export function uuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
@@ -49,22 +52,58 @@ export function now(): string {
   return new Date().toISOString();
 }
 
-/** Ejecuta una función dentro de una transacción SQLite atómica. */
+let _txQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Ejecuta una función dentro de una transacción SQLite atómica.
+ * Usa una cola secuencial (mutex) en JS para evitar solapamiento de BEGIN/COMMIT
+ * sobre el pool de conexiones de tauri-plugin-sql.
+ */
 export async function withTransaction<T>(fn: (db: Database) => Promise<T>): Promise<T> {
-  const db = await getDb();
-  await db.execute('BEGIN IMMEDIATE');
-  try {
-    const result = await fn(db);
-    await db.execute('COMMIT');
-    return result;
-  } catch (err) {
+  const run = async (): Promise<T> => {
+    const db = await getDb();
+    await db.execute('BEGIN IMMEDIATE');
     try {
-      await db.execute('ROLLBACK');
-    } catch {
-      // Silencioso si ya se revirtió
+      const result = await fn(db);
+      await db.execute('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await db.execute('ROLLBACK');
+      } catch {
+        // Silencioso si ya se revirtió
+      }
+      throw err;
     }
-    throw err;
-  }
+  };
+
+  const next = _txQueue.then(run, run);
+  _txQueue = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Genera el próximo número correlativo atómico para comprobantes (VTA, OC, PED, DEV, TRF, etc.).
+ * Debe invocarse idealmente dentro de withTransaction.
+ */
+export async function nextDocumentNumber(
+  db: Database,
+  companyId: string,
+  docType: string,
+  prefix: string
+): Promise<string> {
+  await db.execute(
+    `INSERT INTO document_sequences (company_id, doc_type, last_number)
+     VALUES (?, ?, 1)
+     ON CONFLICT(company_id, doc_type) DO UPDATE SET last_number = last_number + 1`,
+    [companyId, docType]
+  );
+  const rows = await db.select<{ last_number: number }[]>(
+    'SELECT last_number FROM document_sequences WHERE company_id = ? AND doc_type = ?',
+    [companyId, docType]
+  );
+  const seq = rows?.[0]?.last_number ?? 1;
+  return `${prefix}-${String(seq).padStart(6, '0')}`;
 }
 
 // =============================================================================
@@ -496,6 +535,39 @@ const V2_CASH_AND_PAYMENTS_STATEMENTS: string[] = [
   `ALTER TABLE customer_payments ADD COLUMN receipt_number TEXT`,
 ];
 
+const V3_INTEGRITY_AND_OPERATORS_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS document_sequences (
+    company_id  TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    doc_type    TEXT NOT NULL,
+    last_number INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (company_id, doc_type)
+  )`,
+  `CREATE TABLE IF NOT EXISTS users (
+    id           TEXT PRIMARY KEY,
+    company_id   TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    role         TEXT NOT NULL DEFAULT 'ADMIN',
+    pin_hash     TEXT,
+    avatar_color TEXT NOT NULL DEFAULT 'bg-zinc-900',
+    active       INTEGER NOT NULL DEFAULT 1,
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS paused_sales (
+    id            TEXT PRIMARY KEY,
+    company_id    TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    customer_id   TEXT,
+    customer_name TEXT NOT NULL DEFAULT 'Consumidor Final',
+    payload_json  TEXT NOT NULL,
+    total_amount  REAL NOT NULL DEFAULT 0.0,
+    item_count    INTEGER NOT NULL DEFAULT 0,
+    created_by    TEXT,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `ALTER TABLE sale_returns ADD COLUMN cash_shift_id TEXT`,
+  `ALTER TABLE sale_returns ADD COLUMN refund_method TEXT DEFAULT 'EFECTIVO'`,
+  `ALTER TABLE sales ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0.0`,
+];
+
 const MIGRATIONS: { version: number; name: string; statements: string[] }[] = [
   {
     version: 1,
@@ -506,6 +578,11 @@ const MIGRATIONS: { version: number; name: string; statements: string[] }[] = [
     version: 2,
     name: 'cash_and_payments_columns',
     statements: V2_CASH_AND_PAYMENTS_STATEMENTS,
+  },
+  {
+    version: 3,
+    name: 'sequences_users_paused_sales',
+    statements: V3_INTEGRITY_AND_OPERATORS_STATEMENTS,
   },
 ];
 
@@ -525,15 +602,26 @@ async function runMigrations(db: Database): Promise<void> {
 
   for (const migration of MIGRATIONS) {
     if (!appliedVersions.has(migration.version)) {
-      for (const stmt of migration.statements) {
-        await db.execute(stmt);
-      }
+      await db.execute('BEGIN IMMEDIATE');
+      try {
+        for (const stmt of migration.statements) {
+          await db.execute(stmt);
+        }
 
-      await db.execute(
-        'INSERT INTO _migrations (version, name) VALUES (?, ?)',
-        [migration.version, migration.name]
-      );
-      console.info(`[DB] Migración v${migration.version} (${migration.name}) aplicada.`);
+        await db.execute(
+          'INSERT INTO _migrations (version, name) VALUES (?, ?)',
+          [migration.version, migration.name]
+        );
+        await db.execute('COMMIT');
+        console.info(`[DB] Migración v${migration.version} (${migration.name}) aplicada.`);
+      } catch (err) {
+        try {
+          await db.execute('ROLLBACK');
+        } catch {
+          // Silencioso
+        }
+        throw err;
+      }
     }
   }
 }

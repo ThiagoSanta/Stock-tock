@@ -55,6 +55,7 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
         customers,
         suppliers,
         sales,
+        saleReturns,
         purchases,
         orders,
         customerPayments,
@@ -62,6 +63,10 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
         cashShifts,
         stockLots,
         supplierPayments,
+        auditLog,
+        documentSequences,
+        users,
+        pausedSales,
       ] = await Promise.all([
         db.select<any[]>('SELECT * FROM companies WHERE id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM warehouses WHERE company_id = ?', [companyId]),
@@ -72,6 +77,7 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
         db.select<any[]>('SELECT * FROM customers WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM suppliers WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM sales WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM sale_returns WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM purchases WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM orders WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM customer_payments WHERE company_id = ?', [companyId]),
@@ -79,17 +85,23 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
         db.select<any[]>('SELECT * FROM cash_shifts WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM stock_lots WHERE company_id = ?', [companyId]),
         db.select<any[]>('SELECT * FROM supplier_payments WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM audit_log WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM document_sequences WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM users WHERE company_id = ?', [companyId]),
+        db.select<any[]>('SELECT * FROM paused_sales WHERE company_id = ?', [companyId]),
       ]);
 
       const productIds = (products || []).map((p: any) => p.id);
       const saleIds = (sales || []).map((s: any) => s.id);
+      const returnIds = (saleReturns || []).map((r: any) => r.id);
       const purchaseIds = (purchases || []).map((p: any) => p.id);
       const orderIds = (orders || []).map((o: any) => o.id);
 
       // Tablas hijas filtradas
-      const [productVariants, saleItems, purchaseItems, orderItems] = await Promise.all([
+      const [productVariants, saleItems, saleReturnItems, purchaseItems, orderItems] = await Promise.all([
         selectChildRows('product_variants', 'product_id', productIds),
         selectChildRows('sale_items', 'sale_id', saleIds),
+        selectChildRows('sale_return_items', 'return_id', returnIds),
         selectChildRows('purchase_items', 'purchase_id', purchaseIds),
         selectChildRows('order_items', 'order_id', orderIds),
       ]);
@@ -97,7 +109,7 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
       const backupData = {
         meta: {
           system: 'Stock·tock ERP',
-          version: '1.1',
+          version: '1.2',
           companyId,
           companyName,
           exportedAt: new Date().toISOString(),
@@ -105,6 +117,7 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
             products: products?.length || 0,
             stockMovements: stockMovements?.length || 0,
             sales: sales?.length || 0,
+            saleReturns: saleReturns?.length || 0,
             customers: customers?.length || 0,
             suppliers: suppliers?.length || 0,
             payments: customerPayments?.length || 0,
@@ -123,6 +136,8 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
           suppliers: suppliers || [],
           sales: sales || [],
           saleItems: saleItems || [],
+          saleReturns: saleReturns || [],
+          saleReturnItems: saleReturnItems || [],
           purchases: purchases || [],
           purchaseItems: purchaseItems || [],
           orders: orders || [],
@@ -131,6 +146,10 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
           cashShifts: cashShifts || [],
           stockLots: stockLots || [],
           supplierPayments: supplierPayments || [],
+          auditLog: auditLog || [],
+          documentSequences: documentSequences || [],
+          users: users || [],
+          pausedSales: pausedSales || [],
         },
       };
 
@@ -149,9 +168,9 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
 
       const nowStr = new Date().toLocaleDateString('es-AR') + ' ' + new Date().toLocaleTimeString('es-AR');
       setLastBackupDate(nowStr);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error generando backup:', err);
-      alert('Error generando la copia de seguridad. Revisa la conexión.');
+      setRestoreError(err?.message || 'Error generando la copia de seguridad.');
     } finally {
       setDownloading(false);
     }
@@ -199,19 +218,53 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
       const cleanStock = (data.inventoryStock || []).map(({ available_stock: _a, ...rest }: any) => rest);
       const cleanSales = (data.sales || []).map(({ estimated_gross_margin: _m, ...rest }: any) => rest);
 
+      const ALLOWED_COLUMNS: Record<string, Set<string>> = {
+        categories: new Set(['id', 'company_id', 'name', 'slug', 'parent_id', 'created_at']),
+        products: new Set([
+          'id', 'company_id', 'category_id', 'name', 'description', 'sku', 'barcode',
+          'unit_of_measure', 'cost_price', 'sale_price', 'wholesale_price', 'special_price',
+          'min_stock_alert', 'max_stock', 'tracks_lots_and_expiry', 'has_variants',
+          'image_url', 'storage_location', 'active', 'created_at', 'updated_at',
+        ]),
+        product_variants: new Set(['id', 'product_id', 'name', 'sku', 'barcode', 'cost_price', 'sale_price', 'active', 'created_at']),
+        inventory_stock: new Set(['id', 'company_id', 'warehouse_id', 'product_id', 'variant_id', 'physical_stock', 'reserved_stock', 'updated_at']),
+        customers: new Set(['id', 'company_id', 'name', 'tax_id', 'email', 'phone', 'address', 'notes', 'credit_limit', 'price_list', 'active', 'created_at', 'updated_at']),
+        customer_payments: new Set(['id', 'company_id', 'customer_id', 'amount', 'payment_method', 'notes', 'receipt_number', 'created_at']),
+        suppliers: new Set(['id', 'company_id', 'name', 'tax_id', 'contact_name', 'email', 'phone', 'address', 'notes', 'active', 'created_at', 'updated_at']),
+        orders: new Set(['id', 'company_id', 'warehouse_id', 'order_number', 'customer_id', 'customer_name', 'status', 'total_amount', 'notes', 'confirmed_at', 'dispatched_at', 'created_at', 'updated_at']),
+        order_items: new Set(['id', 'order_id', 'product_id', 'variant_id', 'product_name', 'quantity_requested', 'quantity_dispatched', 'unit_price', 'subtotal']),
+        purchases: new Set(['id', 'company_id', 'warehouse_id', 'supplier_id', 'supplier_name', 'purchase_number', 'status', 'total_amount', 'notes', 'received_at', 'created_at', 'updated_at']),
+        purchase_items: new Set(['id', 'purchase_id', 'product_id', 'variant_id', 'product_name', 'quantity_ordered', 'quantity_received', 'unit_cost', 'subtotal']),
+        sales: new Set(['id', 'company_id', 'warehouse_id', 'sale_number', 'origin', 'order_id', 'customer_id', 'customer_name', 'total_amount', 'total_cost', 'discount_amount', 'payment_method', 'cash_shift_id', 'notes', 'created_at']),
+        sale_items: new Set(['id', 'sale_id', 'product_id', 'variant_id', 'product_name', 'quantity', 'unit_price', 'historical_cost_price', 'subtotal']),
+        sale_returns: new Set(['id', 'company_id', 'sale_id', 'warehouse_id', 'return_number', 'total_refund', 'reason', 'cash_shift_id', 'refund_method', 'created_at']),
+        sale_return_items: new Set(['id', 'return_id', 'sale_item_id', 'product_id', 'variant_id', 'quantity', 'unit_price', 'subtotal']),
+        stock_movements: new Set(['id', 'company_id', 'warehouse_id', 'product_id', 'variant_id', 'movement_type', 'reference_type', 'reference_id', 'quantity', 'balance_physical_after', 'balance_reserved_after', 'balance_available_after', 'unit_cost', 'notes', 'created_at', 'created_by']),
+        cash_shifts: new Set(['id', 'company_id', 'warehouse_id', 'shift_type', 'cashier_name', 'initial_cash', 'counted_cash', 'expected_cash', 'cash_difference', 'opened_at', 'closed_at', 'opening_balance', 'expected_balance', 'counted_balance', 'status', 'notes']),
+        cash_movements: new Set(['id', 'company_id', 'cash_shift_id', 'type', 'movement_type', 'category', 'amount', 'concept', 'description', 'voucher_number', 'responsible_name', 'created_at']),
+        stock_lots: new Set(['id', 'company_id', 'warehouse_id', 'product_id', 'lot_number', 'expiry_date', 'initial_quantity', 'current_quantity', 'unit_cost', 'notes', 'created_at', 'updated_at']),
+        supplier_payments: new Set(['id', 'company_id', 'supplier_id', 'payment_order_number', 'amount', 'payment_method', 'notes', 'created_at']),
+        audit_log: new Set(['id', 'company_id', 'table_name', 'record_id', 'action', 'old_data', 'new_data', 'created_by', 'created_at']),
+        document_sequences: new Set(['company_id', 'doc_type', 'last_number']),
+        users: new Set(['id', 'company_id', 'name', 'role', 'pin_hash', 'avatar_color', 'active', 'created_at']),
+        paused_sales: new Set(['id', 'company_id', 'customer_id', 'customer_name', 'payload_json', 'total_amount', 'item_count', 'created_by', 'created_at']),
+      };
+
       await withTransaction(async (db) => {
-        const upsertTable = async (table: string, rows: any[] | undefined) => {
-          if (!rows || rows.length === 0) return;
+        const upsertTable = async (table: string, rows: any[] | undefined, conflictCols = 'id') => {
+          const allowed = ALLOWED_COLUMNS[table];
+          if (!allowed || !rows || rows.length === 0) return;
           for (const row of rows) {
-            const cols = Object.keys(row);
+            const cols = Object.keys(row).filter((c) => allowed.has(c));
             if (cols.length === 0) continue;
             const placeholders = cols.map(() => '?').join(',');
+            const conflictSet = new Set(conflictCols.split(','));
             const updateClause = cols
-              .filter((c) => c !== 'id')
+              .filter((c) => !conflictSet.has(c))
               .map((c) => `${c} = excluded.${c}`)
               .join(', ');
             const sql = updateClause
-              ? `INSERT INTO ${table} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updateClause}`
+              ? `INSERT INTO ${table} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT(${conflictCols}) DO UPDATE SET ${updateClause}`
               : `INSERT OR IGNORE INTO ${table} (${cols.join(',')}) VALUES (${placeholders})`;
             await db.execute(sql, cols.map((c) => row[c]));
           }
@@ -231,11 +284,17 @@ export function BackupManager({ companyId, companyName }: BackupManagerProps) {
         await upsertTable('purchase_items', data.purchaseItems);
         await upsertTable('sales', cleanSales);
         await upsertTable('sale_items', data.saleItems);
+        await upsertTable('sale_returns', data.saleReturns);
+        await upsertTable('sale_return_items', data.saleReturnItems);
         await upsertTable('stock_movements', data.stockMovements);
-        await upsertTable('cash_movements', data.cashMovements);
         await upsertTable('cash_shifts', data.cashShifts);
+        await upsertTable('cash_movements', data.cashMovements);
         await upsertTable('stock_lots', data.stockLots);
         await upsertTable('supplier_payments', data.supplierPayments);
+        await upsertTable('audit_log', data.auditLog);
+        await upsertTable('document_sequences', data.documentSequences, 'company_id,doc_type');
+        await upsertTable('users', data.users);
+        await upsertTable('paused_sales', data.pausedSales);
       });
 
       setRestoreSuccess(

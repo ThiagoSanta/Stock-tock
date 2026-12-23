@@ -26,18 +26,21 @@ import { ProductWithStock } from '@/core/application/ports/IProductRepository';
 import { PaymentMethod, Sale } from '@/core/domain/sales/types';
 import { SaleA4InvoiceModal } from '@/presentation/modules/sales/SaleA4InvoiceModal';
 import { QuoteA4Modal, QuoteData } from '@/presentation/modules/orders/QuoteA4Modal';
-import { getDb, uuid } from '@/utils/db/database';
+import { getDb, withTransaction, nextDocumentNumber, uuid } from '@/utils/db/database';
 import { useUserRole } from '@/utils/security/UserRoleContext';
 import { AuditService } from '@/core/application/services/AuditService';
 
 export interface CartItem {
   product: ProductWithStock;
   quantity: number;
+  lockedUnitPrice?: number;
 }
 
 export interface PausedTicket {
   id: string;
+  customerId?: string;
   customerName: string;
+  priceList?: 'MINORISTA' | 'MAYORISTA' | 'GREMIO';
   cart: CartItem[];
   adjustmentType: 'NONE' | 'DISCOUNT_PERCENT' | 'DISCOUNT_FIXED' | 'SURCHARGE_PERCENT' | 'SURCHARGE_FIXED';
   adjustmentValue: string;
@@ -46,6 +49,8 @@ export interface PausedTicket {
   timestamp: string;
   total: number;
 }
+
+const MAX_PAUSED_TICKETS = 5;
 
 interface PosModalProps {
   isOpen: boolean;
@@ -104,30 +109,47 @@ export function PosModal({
   const [adjustmentValue, setAdjustmentValue] = useState<string>('');
   const [saleNotes, setSaleNotes] = useState('');
 
-  // Carritos en Espera (Pausar Venta)
-  const [pausedTickets, setPausedTickets] = useState<PausedTicket[]>(() => {
-    try {
-      const saved = localStorage.getItem('stocktock_paused_pos_tickets');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Carritos en Espera (Pausar Venta, máx 5 en SQLite)
+  const [pausedTickets, setPausedTickets] = useState<PausedTicket[]>([]);
   const [showPausedList, setShowPausedList] = useState(false);
+  const [priceChanges, setPriceChanges] = useState<Array<{
+    productId: string;
+    name: string;
+    oldPrice: number;
+    newPrice: number;
+  }>>([]);
+  const [useNewPricesForResumed, setUseNewPricesForResumed] = useState(true);
 
   // Módulo de Presupuestos A4
   const [activeQuote, setActiveQuote] = useState<QuoteData | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Guardar tickets pausados en localStorage
+  // Cargar tickets pausados desde SQLite al abrir
   useEffect(() => {
-    try {
-      localStorage.setItem('stocktock_paused_pos_tickets', JSON.stringify(pausedTickets));
-    } catch {
-      // Silencioso
-    }
-  }, [pausedTickets]);
+    if (!isOpen || !companyId) return;
+    (async () => {
+      try {
+        const db = await getDb();
+        const rows = await db.select<any[]>(
+          'SELECT * FROM paused_sales WHERE company_id = ? ORDER BY created_at DESC LIMIT ?',
+          [companyId, MAX_PAUSED_TICKETS]
+        );
+        const parsed: PausedTicket[] = [];
+        for (const r of rows || []) {
+          try {
+            const payload = JSON.parse(r.payload_json);
+            parsed.push({ ...payload, id: r.id });
+          } catch {
+            // Ignorar registros corruptos
+          }
+        }
+        setPausedTickets(parsed);
+      } catch {
+        // Silencioso
+      }
+    })();
+  }, [isOpen, companyId]);
 
   // Atajos de teclado en Mostrador (F2, F3, F4, F8, F9)
   useEffect(() => {
@@ -179,6 +201,14 @@ export function PosModal({
             [companyId]
           );
 
+          const returnsData = await db.select<any[]>(
+            `SELECT s.customer_id, sr.total_refund
+             FROM sale_returns sr
+             JOIN sales s ON s.id = sr.sale_id
+             WHERE sr.company_id = ? AND s.customer_id IS NOT NULL AND s.payment_method = 'CUENTA_CORRIENTE'`,
+            [companyId]
+          );
+
           const payData = await db.select<any[]>(
             'SELECT customer_id, amount FROM customer_payments WHERE company_id = ?',
             [companyId]
@@ -187,6 +217,9 @@ export function PosModal({
           const debtMap = new Map<string, number>();
           (salesData || []).forEach((s: any) => {
             debtMap.set(s.customer_id, (debtMap.get(s.customer_id) || 0) + Number(s.total_amount || 0));
+          });
+          (returnsData || []).forEach((r: any) => {
+            debtMap.set(r.customer_id, (debtMap.get(r.customer_id) || 0) - Number(r.total_refund || 0));
           });
           (payData || []).forEach((p: any) => {
             debtMap.set(p.customer_id, (debtMap.get(p.customer_id) || 0) - Number(p.amount || 0));
@@ -225,14 +258,17 @@ export function PosModal({
       setSelectedCustomerId('');
       setActivePriceList('MINORISTA');
       setCustomerName('Consumidor Final');
+      setPriceChanges([]);
+      setUseNewPricesForResumed(true);
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
 
-  // Filtrado rápido de catálogo
+  // Filtrado rápido de catálogo (solo productos activos)
   const filteredProducts = products
     .filter((p) => {
+      if (!p.active) return false;
       const q = searchTerm.toLowerCase().trim();
       return (
         q.length > 0 &&
@@ -275,7 +311,7 @@ export function PosModal({
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
 
-  // Resolución de precio dinámico según la lista activa
+  // Resolución de precio dinámico según la lista activa y elección ante cambios en pausa
   const getProductPrice = (product: ProductWithStock, list: 'MINORISTA' | 'MAYORISTA' | 'GREMIO') => {
     if (list === 'MAYORISTA' && product.wholesalePrice && product.wholesalePrice > 0) {
       return product.wholesalePrice;
@@ -286,8 +322,16 @@ export function PosModal({
     return product.salePrice;
   };
 
+  const getCartItemUnitPrice = (item: CartItem) => {
+    const currentPrice = getProductPrice(item.product, activePriceList);
+    if (priceChanges.length > 0 && !useNewPricesForResumed && item.lockedUnitPrice !== undefined) {
+      return item.lockedUnitPrice;
+    }
+    return currentPrice;
+  };
+
   // Cálculos de Totales y Ajustes (Descuentos y Recargos)
-  const rawSubtotal = cart.reduce((sum, item) => sum + item.quantity * getProductPrice(item.product, activePriceList), 0);
+  const rawSubtotal = cart.reduce((sum, item) => sum + item.quantity * getCartItemUnitPrice(item), 0);
   const totalCost = cart.reduce((sum, item) => sum + item.quantity * item.product.costPrice, 0);
 
   const numAdj = parseFloat(adjustmentValue) || 0;
@@ -304,18 +348,30 @@ export function PosModal({
   }
 
   const finalTotalAmount = Math.max(0, rawSubtotal + adjustmentAmount);
+  const effectiveDiscountPct =
+    rawSubtotal > 0 && adjustmentAmount < 0 ? (Math.abs(adjustmentAmount) / rawSubtotal) * 100 : 0;
   const estimatedMargin = finalTotalAmount - totalCost;
 
   const hasInsufficientStock = cart.some((item) => item.quantity > item.product.availableStock);
 
-  // 1. Pausar ticket actual
-  const handlePauseCurrentTicket = () => {
+  // 1. Pausar ticket actual (máx. 5)
+  const handlePauseCurrentTicket = async () => {
     if (cart.length === 0) return;
+    if (pausedTickets.length >= MAX_PAUSED_TICKETS) {
+      setError(`Alcanzaste el máximo de ${MAX_PAUSED_TICKETS} ventas en pausa. Reanudá o descartá una para continuar.`);
+      return;
+    }
 
+    const ticketId = uuid();
     const newTicket: PausedTicket = {
-      id: `PAUSA-${Date.now().toString().slice(-6)}`,
+      id: ticketId,
+      customerId: selectedCustomerId || undefined,
       customerName: customerName.trim() || 'Consumidor Final',
-      cart: [...cart],
+      priceList: activePriceList,
+      cart: cart.map((item) => ({
+        ...item,
+        lockedUnitPrice: getCartItemUnitPrice(item),
+      })),
       adjustmentType,
       adjustmentValue,
       paymentMethod,
@@ -324,29 +380,92 @@ export function PosModal({
       total: finalTotalAmount,
     };
 
+    try {
+      const db = await getDb();
+      await db.execute(
+        `INSERT INTO paused_sales (id, company_id, customer_id, customer_name, payload_json, total_amount, item_count, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          ticketId,
+          companyId,
+          selectedCustomerId || null,
+          newTicket.customerName,
+          JSON.stringify(newTicket),
+          finalTotalAmount,
+          cart.length,
+          currentUser.name,
+        ]
+      );
+    } catch {
+      // Fallback en memoria si falla DB
+    }
+
     setPausedTickets((prev) => [newTicket, ...prev]);
     setCart([]);
+    setSelectedCustomerId('');
     setCustomerName('Consumidor Final');
+    setActivePriceList('MINORISTA');
     setAdjustmentType('NONE');
     setAdjustmentValue('');
     setSaleNotes('');
+    setPriceChanges([]);
+    setUseNewPricesForResumed(true);
     setShowPausedList(false);
   };
 
-  // 2. Reanudar ticket pausado
-  const handleResumeTicket = (ticket: PausedTicket) => {
-    setCart(ticket.cart);
+  // 2. Reanudar ticket pausado y detectar cambios de precio en catálogo
+  const handleResumeTicket = async (ticket: PausedTicket) => {
+    const list = ticket.priceList || 'MINORISTA';
+    const detectedChanges: Array<{ productId: string; name: string; oldPrice: number; newPrice: number }> = [];
+
+    const rehydratedCart: CartItem[] = ticket.cart.map((item) => {
+      const freshProduct = products.find((p) => p.id === item.product.id) || item.product;
+      const oldPrice = item.lockedUnitPrice ?? getProductPrice(item.product, list);
+      const newPrice = getProductPrice(freshProduct, list);
+      if (Math.abs(newPrice - oldPrice) > 0.001) {
+        detectedChanges.push({
+          productId: freshProduct.id,
+          name: freshProduct.name,
+          oldPrice,
+          newPrice,
+        });
+      }
+      return {
+        product: freshProduct,
+        quantity: item.quantity,
+        lockedUnitPrice: oldPrice,
+      };
+    });
+
+    setCart(rehydratedCart);
+    setSelectedCustomerId(ticket.customerId || '');
     setCustomerName(ticket.customerName);
+    setActivePriceList(list);
     setAdjustmentType(ticket.adjustmentType);
     setAdjustmentValue(ticket.adjustmentValue);
     setPaymentMethod(ticket.paymentMethod);
     setSaleNotes(ticket.notes);
+    setPriceChanges(detectedChanges);
+    setUseNewPricesForResumed(true);
+
+    try {
+      const db = await getDb();
+      await db.execute('DELETE FROM paused_sales WHERE id = ?', [ticket.id]);
+    } catch {
+      // Silencioso
+    }
     setPausedTickets((prev) => prev.filter((t) => t.id !== ticket.id));
     setShowPausedList(false);
   };
 
   // 3. Eliminar ticket pausado
-  const handleDeletePausedTicket = (ticketId: string) => {
+  const handleDeletePausedTicket = async (ticketId: string) => {
+    try {
+      const db = await getDb();
+      await db.execute('DELETE FROM paused_sales WHERE id = ?', [ticketId]);
+    } catch {
+      // Silencioso
+    }
     setPausedTickets((prev) => prev.filter((t) => t.id !== ticketId));
   };
 
@@ -358,11 +477,8 @@ export function PosModal({
       return;
     }
 
-    if (
-      paymentMethod === 'CUENTA_CORRIENTE' &&
-      (!customerName || customerName.trim() === 'Consumidor Final')
-    ) {
-      setError('Para vender a Cuenta Corriente debés ingresar el nombre específico del cliente.');
+    if (paymentMethod === 'CUENTA_CORRIENTE' && !selectedCustomerId) {
+      setError('Para vender a Cuenta Corriente debés seleccionar un cliente registrado.');
       return;
     }
 
@@ -393,7 +509,7 @@ export function PosModal({
         customerId: selectedCustomerId || undefined,
         notes: fullNotes || undefined,
         items: cart.map((item) => {
-          const unitPrice = getProductPrice(item.product, activePriceList);
+          const unitPrice = getCartItemUnitPrice(item);
           return {
             productId: item.product.id,
             productName: item.product.name,
@@ -435,53 +551,67 @@ export function PosModal({
     const validUntilDate = new Date();
     validUntilDate.setDate(today.getDate() + 15);
 
+    const quoteItems = cart.map((item) => {
+      const unitPrice = getCartItemUnitPrice(item);
+      return {
+        productId: item.product.id,
+        name: item.product.name,
+        quantity: item.quantity,
+        unitPrice,
+        subtotal: item.quantity * unitPrice,
+      };
+    });
+
     const quoteData: QuoteData = {
       quoteNumber,
       date: today.toLocaleDateString('es-AR'),
       validUntil: validUntilDate.toLocaleDateString('es-AR'),
       customerName: customerName.trim() || 'Consumidor / Cliente Solicitante',
       companyName,
-      items: cart.map((item) => {
-        const unitPrice = getProductPrice(item.product, activePriceList);
-        return {
-          name: item.product.name,
-          quantity: item.quantity,
-          unitPrice,
-          subtotal: item.quantity * unitPrice,
-        };
-      }),
+      items: quoteItems.map(({ name, quantity, unitPrice, subtotal }) => ({ name, quantity, unitPrice, subtotal })),
       totalAmount: finalTotalAmount,
       notes: saleNotes || undefined,
     };
 
-    // Guardar también en tabla orders como PRESUPUESTO si companyId está disponible
+    // Guardar también en tabla orders + order_items como PRESUPUESTO
     try {
       if (companyId) {
-        const db = await getDb();
-        let whId = defaultWarehouseId;
-        if (!whId) {
-          const whRows = await db.select<any[]>(
-            'SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1',
-            [companyId]
-          );
-          whId = whRows[0]?.id;
-        }
-        if (whId) {
-          await db.execute(
-            `INSERT INTO orders (id, company_id, warehouse_id, order_number, customer_id, customer_name, status, total_amount, notes)
-             VALUES (?, ?, ?, ?, ?, ?, 'PRESUPUESTO', ?, ?)`,
-            [
-              uuid(),
-              companyId,
-              whId,
-              quoteNumber,
-              selectedCustomerId || null,
-              customerName.trim() || 'Consumidor Final',
-              finalTotalAmount,
-              `Presupuesto emitido a ${customerName}. Validez 15 días. ${saleNotes}`,
-            ]
-          );
-        }
+        await withTransaction(async (db) => {
+          let whId = defaultWarehouseId;
+          if (!whId) {
+            const whRows = await db.select<any[]>(
+              'SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1',
+              [companyId]
+            );
+            whId = whRows[0]?.id;
+          }
+          if (whId) {
+            const orderId = uuid();
+            const seqQuote = await nextDocumentNumber(db, companyId, 'QUOTE', 'PTO');
+            quoteData.quoteNumber = seqQuote;
+            await db.execute(
+              `INSERT INTO orders (id, company_id, warehouse_id, order_number, customer_id, customer_name, status, total_amount, notes)
+               VALUES (?, ?, ?, ?, ?, ?, 'PRESUPUESTO', ?, ?)`,
+              [
+                orderId,
+                companyId,
+                whId,
+                seqQuote,
+                selectedCustomerId || null,
+                customerName.trim() || 'Consumidor Final',
+                finalTotalAmount,
+                `Presupuesto emitido a ${customerName}. Validez 15 días. ${saleNotes}`,
+              ]
+            );
+            for (const qItem of quoteItems) {
+              await db.execute(
+                `INSERT INTO order_items (id, order_id, product_id, product_name, quantity_requested, quantity_dispatched, unit_price, subtotal)
+                 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+                [uuid(), orderId, qItem.productId, qItem.name, qItem.quantity, qItem.unitPrice, qItem.subtotal]
+              );
+            }
+          }
+        });
       }
     } catch (err) {
       console.warn('Presupuesto no persistido en orders:', err);
@@ -544,7 +674,7 @@ export function PosModal({
               title="Ver tickets pausados"
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>En Espera ({pausedTickets.length})</span>
+              <span>En Espera ({pausedTickets.length}/{MAX_PAUSED_TICKETS})</span>
             </button>
 
             {/* Botón Pausar Venta */}
@@ -804,7 +934,7 @@ export function PosModal({
                           <p className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">{product.name}</p>
                           <div className="flex items-center gap-2 mt-0.5">
                             <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                              ${getProductPrice(product, activePriceList).toLocaleString('es-AR')} c/u
+                              ${getCartItemUnitPrice(cart.find((c) => c.product.id === product.id)!).toLocaleString('es-AR')} c/u
                             </span>
                             {isInsufficient && (
                               <span className="text-[10px] font-semibold text-rose-800 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 px-1 rounded border border-rose-200 dark:border-rose-800/70">
@@ -839,7 +969,7 @@ export function PosModal({
                         </div>
 
                         <span className="w-20 text-right font-mono font-bold text-zinc-900 dark:text-zinc-100 tabular-nums">
-                          ${(quantity * getProductPrice(product, activePriceList)).toLocaleString('es-AR')}
+                          ${(quantity * getCartItemUnitPrice(cart.find((c) => c.product.id === product.id)!)).toLocaleString('es-AR')}
                         </span>
 
                         <button
@@ -855,6 +985,54 @@ export function PosModal({
                 )}
               </div>
             </div>
+
+            {/* Aviso de cambio de precios al reanudar venta en pausa (solo visible si hubo cambios) */}
+            {priceChanges.length > 0 && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800/80 text-xs space-y-2"
+              >
+                <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-bold">
+                      Se detectaron aumentos/cambios de precio mientras esta venta estaba en pausa:
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] font-mono">
+                      {priceChanges.map((ch) => (
+                        <li key={ch.productId}>
+                          {ch.name}: ${ch.oldPrice.toLocaleString('es-AR')} → ${ch.newPrice.toLocaleString('es-AR')}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setUseNewPricesForResumed(true)}
+                    className={`h-7 px-2.5 rounded border text-[11px] font-bold transition-colors cursor-pointer ${
+                      useNewPricesForResumed
+                        ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-400 dark:text-zinc-950 dark:border-amber-400'
+                        : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700'
+                    }`}
+                  >
+                    Cobrar con precio nuevo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUseNewPricesForResumed(false)}
+                    className={`h-7 px-2.5 rounded border text-[11px] font-bold transition-colors cursor-pointer ${
+                      !useNewPricesForResumed
+                        ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-400 dark:text-zinc-950 dark:border-amber-400'
+                        : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700'
+                    }`}
+                  >
+                    Mantener precio anterior (al pausar)
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Ajustes de Descuento / Recargo en Mostrador */}
             <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -898,6 +1076,19 @@ export function PosModal({
                 </div>
               )}
             </div>
+
+            {/* Alerta preventiva si el descuento supera o iguala el 50% */}
+            {effectiveDiscountPct >= 50 && (
+              <div
+                role="alert"
+                className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800/70 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2 font-medium"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                <span>
+                  <strong>Descuento elevado ({effectiveDiscountPct.toFixed(0)}%):</strong> Estás aplicando un descuento igual o superior al 50%. Verificá el importe antes de cobrar.
+                </span>
+              </div>
+            )}
 
             {/* Cliente y Medio de Cobro */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">

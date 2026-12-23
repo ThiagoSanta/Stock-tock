@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, Plus, Check, Pencil, Trash2 } from 'lucide-react';
-import { useUserRole, ROLE_AVATAR_COLORS } from '@/utils/security/UserRoleContext';
-import { UserProfile, UserRole } from '@/core/domain/security/types';
+import { Shield, Plus, Check, Pencil, Trash2, Lock } from 'lucide-react';
+import { useUserRole, ROLE_AVATAR_COLORS, OperatorProfile } from '@/utils/security/UserRoleContext';
+import { UserRole } from '@/core/domain/security/types';
 import { Modal, Button, Badge, Input, Select } from '@/presentation/components/ui';
 
 interface OperatorSwitcherModalProps {
@@ -21,60 +21,97 @@ export function OperatorSwitcherModal({ isOpen, onClose }: OperatorSwitcherModal
   // Crear
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newRole, setNewRole] = useState<UserRole>('CASHIER');
+  const [newRole, setNewRole] = useState<UserRole>('ADMIN');
+  const [newPin, setNewPin] = useState('');
 
   // Editar
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
-  const [editRole, setEditRole] = useState<UserRole>('CASHIER');
+  const [editRole, setEditRole] = useState<UserRole>('ADMIN');
+  const [editPin, setEditPin] = useState('');
 
   // Confirmar eliminación
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const handleSelect = async (profile: UserProfile) => {
+  // Verificación de PIN al cambiar a un operador protegido
+  const [pinTarget, setPinTarget] = useState<OperatorProfile | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  const handleSelect = async (profile: OperatorProfile) => {
+    setPinError(null);
+    if (profile.id === currentUser.id) {
+      onClose();
+      return;
+    }
+    if (profile.hasPin) {
+      setPinTarget(profile);
+      setPinInput('');
+      return;
+    }
     await switchProfile(profile);
     onClose();
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleVerifyPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinTarget) return;
+    setPinError(null);
+    try {
+      await switchProfile(pinTarget, pinInput);
+      setPinTarget(null);
+      setPinInput('');
+      onClose();
+    } catch (err: any) {
+      setPinError(err?.message || 'PIN incorrecto.');
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
 
-    createProfile({
+    await createProfile({
       name: newName.trim(),
       role: newRole,
       avatarColor: ROLE_AVATAR_COLORS[newRole],
+      pin: newPin.trim() || undefined,
     });
 
     setNewName('');
-    setNewRole('CASHIER');
+    setNewRole('ADMIN');
+    setNewPin('');
     setShowAddForm(false);
   };
 
-  const startEdit = (e: React.MouseEvent, profile: UserProfile) => {
+  const startEdit = (e: React.MouseEvent, profile: OperatorProfile) => {
     e.stopPropagation();
     setShowAddForm(false);
     setConfirmDeleteId(null);
+    setPinTarget(null);
     setEditingId(profile.id);
     setEditName(profile.name);
     setEditRole(profile.role);
+    setEditPin('');
   };
 
-  const handleUpdate = (e: React.FormEvent) => {
+  const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingId || !editName.trim()) return;
 
-    updateProfile(editingId, {
+    await updateProfile(editingId, {
       name: editName.trim(),
       role: editRole,
       avatarColor: ROLE_AVATAR_COLORS[editRole],
+      ...(editPin.trim() ? { pin: editPin.trim() } : {}),
     });
     setEditingId(null);
+    setEditPin('');
   };
 
-  const handleDelete = (e: React.MouseEvent, id: string) => {
+  const handleDelete = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    deleteProfile(id);
+    await deleteProfile(id);
     setConfirmDeleteId(null);
     if (editingId === id) setEditingId(null);
   };
@@ -91,6 +128,37 @@ export function OperatorSwitcherModal({ isOpen, onClose }: OperatorSwitcherModal
         <p className="text-xs text-zinc-600 dark:text-zinc-400">
           Seleccioná el operador actual de este puesto de trabajo o administrá los perfiles disponibles.
         </p>
+
+        {pinTarget && (
+          <form
+            onSubmit={handleVerifyPin}
+            className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 space-y-2"
+          >
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Ingresá el PIN de {pinTarget.name}</span>
+            </div>
+            {pinError && <p className="text-[11px] text-rose-700 dark:text-rose-300 font-semibold">{pinError}</p>}
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                autoFocus
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder="PIN..."
+                className="flex-1 h-8 px-2.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
+              />
+              <Button type="button" variant="ghost" size="sm" onClick={() => setPinTarget(null)}>
+                Cancelar
+              </Button>
+              <Button type="submit" variant="primary" size="sm">
+                Ingresar
+              </Button>
+            </div>
+          </form>
+        )}
 
         {/* Lista de Operadores Disponibles */}
         <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
@@ -127,6 +195,15 @@ export function OperatorSwitcherModal({ isOpen, onClose }: OperatorSwitcherModal
                       <option value="ADMIN">Administrador</option>
                     </Select>
                   </div>
+                  <Input
+                    label="Nuevo PIN opcional (dejar vacío para mantener)"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={editPin}
+                    onChange={(e) => setEditPin(e.target.value)}
+                    placeholder="Ej: 1234"
+                  />
                   <div className="flex items-center justify-end gap-2">
                     <Button variant="ghost" size="sm" onClick={() => setEditingId(null)}>
                       Cancelar
@@ -172,6 +249,9 @@ export function OperatorSwitcherModal({ isOpen, onClose }: OperatorSwitcherModal
                         <Badge variant="brand" mono>
                           ACTIVO
                         </Badge>
+                      )}
+                      {p.hasPin && (
+                        <Lock className="w-3 h-3 text-zinc-400" aria-label="Protegido con PIN" />
                       )}
                     </div>
                     <span className="text-[11px] text-zinc-500 dark:text-zinc-400 font-medium block truncate">
@@ -270,6 +350,16 @@ export function OperatorSwitcherModal({ isOpen, onClose }: OperatorSwitcherModal
                 <option value="ADMIN">Administrador</option>
               </Select>
             </div>
+
+            <Input
+              label="PIN numérico opcional (para proteger acceso)"
+              type="password"
+              inputMode="numeric"
+              maxLength={8}
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value)}
+              placeholder="Opcional (ej: 1234)"
+            />
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <Button variant="ghost" size="sm" onClick={() => setShowAddForm(false)}>

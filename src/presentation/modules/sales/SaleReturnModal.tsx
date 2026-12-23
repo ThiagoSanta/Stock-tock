@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Undo2,
@@ -9,7 +9,9 @@ import {
   Boxes,
 } from 'lucide-react';
 import { SaleWithDetails } from '@/core/application/ports/ISaleRepository';
-import { getDb, withTransaction, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, nextDocumentNumber, uuid, now } from '@/utils/db/database';
+import { AuditService } from '@/core/application/services/AuditService';
+import { useUserRole } from '@/utils/security/UserRoleContext';
 
 interface SaleReturnModalProps {
   isOpen: boolean;
@@ -26,8 +28,10 @@ export function SaleReturnModal({
   companyName,
   onReturnComplete,
 }: SaleReturnModalProps) {
+  const { currentUser } = useUserRole();
   // Cantidades a devolver por cada ítem: itemId -> string
   const [returnQtys, setReturnQtys] = useState<Record<string, string>>({});
+  const [alreadyReturned, setAlreadyReturned] = useState<Record<string, number>>({});
   const [reason, setReason] = useState('Devolución de mercadería / Cambio de mostrador');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,11 +42,42 @@ export function SaleReturnModal({
     date: string;
   } | null>(null);
 
+  useEffect(() => {
+    if (!isOpen || !sale) return;
+    setReturnQtys({});
+    setError(null);
+    setReturnVoucher(null);
+    (async () => {
+      try {
+        const db = await getDb();
+        const rows = await db.select<{ sale_item_id: string; returned_qty: number }[]>(
+          `SELECT sri.sale_item_id, COALESCE(SUM(sri.quantity), 0) as returned_qty
+           FROM sale_return_items sri
+           JOIN sale_returns sr ON sr.id = sri.return_id
+           WHERE sr.sale_id = ?
+           GROUP BY sri.sale_item_id`,
+          [sale.id]
+        );
+        const map: Record<string, number> = {};
+        for (const r of rows || []) {
+          map[r.sale_item_id] = Number(r.returned_qty || 0);
+        }
+        setAlreadyReturned(map);
+      } catch {
+        setAlreadyReturned({});
+      }
+    })();
+  }, [isOpen, sale?.id]);
+
   if (!isOpen || !sale) return null;
 
   const handleQtyChange = (itemId: string, val: string, maxQty: number) => {
-    const num = parseFloat(val) || 0;
-    if (num > maxQty) return;
+    if (val === '') {
+      setReturnQtys((prev) => ({ ...prev, [itemId]: '' }));
+      return;
+    }
+    const num = parseFloat(val);
+    if (isNaN(num) || num < 0 || num > maxQty) return;
     setReturnQtys((prev) => ({ ...prev, [itemId]: val }));
   };
 
@@ -86,15 +121,56 @@ export function SaleReturnModal({
         throw new Error('No se encontró un depósito válido para reingresar el stock.');
       }
 
-      const returnNumber = `DEV-${Date.now().toString().slice(-4)}${Math.floor(1000 + Math.random() * 9000)}`;
       const returnId = uuid();
       const createdAt = now();
 
-      await withTransaction(async (tx) => {
+      const returnNumber = await withTransaction(async (tx) => {
+        // Re-verificar dentro de la transacción cuánto ya fue devuelto de esta venta
+        const prevRows = await tx.select<{ sale_item_id: string; returned_qty: number }[]>(
+          `SELECT sri.sale_item_id, COALESCE(SUM(sri.quantity), 0) as returned_qty
+           FROM sale_return_items sri
+           JOIN sale_returns sr ON sr.id = sri.return_id
+           WHERE sr.sale_id = ?
+           GROUP BY sri.sale_item_id`,
+          [sale.id]
+        );
+        const prevMap = new Map<string, number>();
+        for (const r of prevRows || []) {
+          prevMap.set(r.sale_item_id, Number(r.returned_qty || 0));
+        }
+
+        for (const it of itemsToReturn) {
+          const prevRet = prevMap.get(it.id) || 0;
+          const remaining = Math.max(0, it.quantity - prevRet);
+          if (!Number.isFinite(it.returnQty) || it.returnQty <= 0 || it.returnQty > remaining) {
+            throw new Error(
+              `Cantidad a devolver inválida para "${it.productName}". Máximo disponible para devolución: ${remaining}.`
+            );
+          }
+        }
+
+        const shiftRows = await tx.select<{ id: string }[]>(
+          "SELECT id FROM cash_shifts WHERE company_id = ? AND status = 'ABIERTO' ORDER BY opened_at DESC LIMIT 1",
+          [sale.companyId]
+        );
+        const activeShiftId = shiftRows?.[0]?.id ?? null;
+        const retNum = await nextDocumentNumber(tx, sale.companyId, 'SALE_RETURN', 'DEV');
+
         await tx.execute(
-          `INSERT INTO sale_returns (id, company_id, sale_id, warehouse_id, return_number, total_refund, reason, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [returnId, sale.companyId, sale.id, effectiveWarehouseId, returnNumber, totalRefund, reason.trim(), createdAt]
+          `INSERT INTO sale_returns (id, company_id, sale_id, warehouse_id, return_number, total_refund, reason, cash_shift_id, refund_method, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            returnId,
+            sale.companyId,
+            sale.id,
+            effectiveWarehouseId,
+            retNum,
+            totalRefund,
+            reason.trim(),
+            activeShiftId,
+            sale.paymentMethod,
+            createdAt,
+          ]
         );
 
         for (const it of itemsToReturn) {
@@ -144,12 +220,24 @@ export function SaleReturnModal({
               newPhysical,
               reserved,
               newPhysical - reserved,
-              `Devolución ${returnNumber} (Venta ${sale.saleNumber}): ${reason.trim()}`,
+              `Devolución ${retNum} (Venta ${sale.saleNumber}): ${reason.trim()}`,
               createdAt,
             ]
           );
         }
+        return retNum;
       });
+
+      AuditService.logAction({
+        companyId: sale.companyId,
+        userName: currentUser.name,
+        userRole: currentUser.role,
+        module: 'VENTAS',
+        action: 'DEVOLUCION_VENTA',
+        entityId: returnId,
+        entityName: returnNumber,
+        details: `Devolución sobre ${sale.saleNumber} por $${totalRefund.toLocaleString('es-AR')} (${reason.trim()})`,
+      }).catch(() => {});
 
       setReturnVoucher({
         returnNumber,
@@ -330,6 +418,8 @@ export function SaleReturnModal({
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
                   {sale.items.map((item) => {
+                    const prevRet = alreadyReturned[item.id] || 0;
+                    const maxReturnable = Math.max(0, item.quantity - prevRet);
                     const returnVal = returnQtys[item.id] || '';
                     const returnNum = parseFloat(returnVal) || 0;
                     const subtotal = returnNum * item.unitPrice;
@@ -340,22 +430,28 @@ export function SaleReturnModal({
                           <p className="font-semibold text-zinc-900 dark:text-zinc-100">{item.productName}</p>
                           <p className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
                             Precio unitario: ${item.unitPrice.toLocaleString('es-AR')}
+                            {prevRet > 0 && (
+                              <span className="ml-2 text-rose-700 dark:text-rose-400 font-semibold">
+                                • Ya devueltas: {prevRet} un.
+                              </span>
+                            )}
                           </p>
                         </td>
                         <td className="py-2 px-3 text-center font-mono font-medium text-zinc-700 dark:text-zinc-300">
-                          {item.quantity} un.
+                          {maxReturnable} / {item.quantity} un.
                         </td>
                         <td className="py-2 px-3 text-center">
                           <div className="inline-flex items-center gap-1">
                             <input
                               type="number"
                               min="0"
-                              max={item.quantity}
+                              max={maxReturnable}
                               step="1"
+                              disabled={maxReturnable <= 0}
                               placeholder="0"
                               value={returnVal}
-                              onChange={(e) => handleQtyChange(item.id, e.target.value, item.quantity)}
-                              className="w-16 h-7 text-center font-mono font-bold text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 focus:outline-none focus:border-zinc-900"
+                              onChange={(e) => handleQtyChange(item.id, e.target.value, maxReturnable)}
+                              className="w-16 h-7 text-center font-mono font-bold text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 focus:outline-none focus:border-zinc-900 disabled:opacity-40"
                             />
                             <span className="text-[11px] text-zinc-400 dark:text-zinc-500">un.</span>
                           </div>

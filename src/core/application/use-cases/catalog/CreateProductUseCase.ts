@@ -13,11 +13,11 @@ export class CreateProductUseCase {
       throw new Error('El código SKU es obligatorio.');
     }
 
-    if (dto.costPrice < 0 || dto.salePrice < 0) {
-      throw new Error('Los precios no pueden ser negativos.');
+    if (!Number.isFinite(dto.costPrice) || !Number.isFinite(dto.salePrice) || dto.costPrice < 0 || dto.salePrice < 0) {
+      throw new Error('Los precios deben ser valores numéricos válidos no negativos.');
     }
 
-    if ((dto.initialStock ?? 0) < 0) {
+    if (!Number.isFinite(dto.initialStock ?? 0) || (dto.initialStock ?? 0) < 0) {
       throw new Error('El stock inicial no puede ser negativo.');
     }
 

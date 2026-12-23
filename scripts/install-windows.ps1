@@ -56,26 +56,7 @@ if (Test-Path (Join-Path $InstallDir ".git")) {
     git clone $RepoUrl $InstallDir
 }
 
-# 4. Configurar variables de entorno (.env.local) solo si no existen
-$EnvFile = Join-Path $InstallDir ".env.local"
-if (-not (Test-Path $EnvFile)) {
-    $LocalProjectEnv = "C:\Proyectos\Stock-tock\.env.local"
-    if (Test-Path $LocalProjectEnv) {
-        Copy-Item $LocalProjectEnv $EnvFile -Force
-        Write-Host "[4/5] Configuracion de Supabase copiada automaticamente." -ForegroundColor Gray
-    } else {
-        Write-Host ""
-        Write-Host "Configuracion inicial de Supabase (.env.local):" -ForegroundColor Yellow
-        $supaUrl = Read-Host "  Pega tu VITE_SUPABASE_URL"
-        $supaKey = Read-Host "  Pega tu VITE_SUPABASE_ANON_KEY"
-        @(
-            "VITE_SUPABASE_URL=$supaUrl"
-            "VITE_SUPABASE_ANON_KEY=$supaKey"
-        ) | Set-Content -Path $EnvFile -Encoding UTF8
-    }
-}
-
-# 5. Instalar dependencias y compilar
+# 4. Instalar dependencias y compilar
 Write-Host "[4/5] Instalando dependencias y compilando..." -ForegroundColor Cyan
 Push-Location $InstallDir
 npm install --no-audit --no-fund

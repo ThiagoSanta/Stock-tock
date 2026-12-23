@@ -15,7 +15,7 @@ export class SqliteAlertRepository implements IAlertRepository {
        FROM inventory_stock s
        JOIN products p ON p.id = s.product_id
        JOIN warehouses w ON w.id = s.warehouse_id
-       WHERE s.company_id = ?`,
+       WHERE s.company_id = ? AND p.active = 1 AND w.active = 1`,
       [companyId]
     );
 
@@ -84,7 +84,7 @@ export class SqliteAlertRepository implements IAlertRepository {
        FROM inventory_stock s
        JOIN products p ON p.id = s.product_id
        JOIN warehouses w ON w.id = s.warehouse_id
-       WHERE s.company_id = ? AND p.active = 1
+       WHERE s.company_id = ? AND p.active = 1 AND w.active = 1
        ORDER BY p.name ASC`,
       [companyId]
     );

@@ -5,6 +5,7 @@ const eslintConfig = defineConfig([
     "dist/**",
     "build/**",
     "out/**",
+    ".next/**",
     "src-tauri/**",
   ]),
 ]);

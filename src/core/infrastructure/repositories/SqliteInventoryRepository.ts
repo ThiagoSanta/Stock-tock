@@ -1,4 +1,5 @@
-import { getDb, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, nextDocumentNumber, uuid, now } from '@/utils/db/database';
+import { deductLotsFEFO } from '@/utils/db/lotDeduction';
 import { StockMovement, StockMovementType } from '@/core/domain/inventory/types';
 import {
   IInventoryRepository,
@@ -80,144 +81,154 @@ export class SqliteInventoryRepository implements IInventoryRepository {
   }
 
   async adjustStock(dto: AdjustStockDTO): Promise<StockMovement> {
-    const db = await getDb();
+    return withTransaction(async (db) => {
+      const rows = await db.select<any[]>(
+        `SELECT * FROM inventory_stock
+         WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
+         AND variant_id IS ?`,
+        [dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null]
+      );
 
-    const rows = await db.select<any[]>(
-      `SELECT * FROM inventory_stock
-       WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
-       AND (variant_id IS NULL OR variant_id = ?)`,
-      [dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null]
-    );
+      const stockRow = rows[0];
+      const stockId = stockRow?.id ?? uuid();
+      const prevPhysical = stockRow ? Number(stockRow.physical_stock) : 0;
+      const prevReserved = stockRow ? Number(stockRow.reserved_stock) : 0;
 
-    const stockRow = rows[0];
-    const stockId = stockRow?.id ?? uuid();
-    const prevPhysical = stockRow ? Number(stockRow.physical_stock) : 0;
-    const prevReserved = stockRow ? Number(stockRow.reserved_stock) : 0;
-
-    let newPhysical = prevPhysical;
-    const movType: StockMovementType = dto.type;
-    if (dto.type === 'INGRESO_AJUSTE') {
-      newPhysical += dto.quantity;
-    } else {
-      if (prevPhysical - prevReserved < dto.quantity) {
-        throw new Error(`Stock insuficiente. Disponible: ${prevPhysical - prevReserved}`);
+      let newPhysical = prevPhysical;
+      const movType: StockMovementType = dto.type;
+      if (dto.type === 'INGRESO_AJUSTE') {
+        newPhysical += dto.quantity;
+      } else {
+        if (prevPhysical - prevReserved < dto.quantity) {
+          throw new Error(`Stock insuficiente. Disponible: ${prevPhysical - prevReserved}`);
+        }
+        newPhysical -= dto.quantity;
+        await deductLotsFEFO(db, dto.companyId, dto.warehouseId, dto.productId, dto.quantity);
       }
-      newPhysical -= dto.quantity;
-    }
 
-    if (!stockRow) {
+      if (!stockRow) {
+        await db.execute(
+          `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
+           VALUES (?,?,?,?,?,?,0)`,
+          [stockId, dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null, newPhysical]
+        );
+      } else {
+        await db.execute(
+          'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
+          [newPhysical, stockId]
+        );
+      }
+
+      const movId = uuid();
+      const createdAt = now();
+      const newAvailable = newPhysical - prevReserved;
       await db.execute(
-        `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
-         VALUES (?,?,?,?,?,?,0)`,
-        [stockId, dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null, newPhysical]
+        `INSERT INTO stock_movements
+           (id, company_id, warehouse_id, product_id, variant_id, movement_type, reference_type, reference_id,
+            quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at, created_by)
+         VALUES (?,?,?,?,?,?,'MANUAL_ADJUSTMENT',?,?,?,?,?,?,?,?)`,
+        [movId, dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null,
+         movType, movId, dto.quantity, newPhysical, prevReserved, newAvailable, dto.reason, createdAt, 'local-user']
       );
-    } else {
-      await db.execute(
-        'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
-        [newPhysical, stockId]
-      );
-    }
 
-    const movId = uuid();
-    const createdAt = now();
-    const newAvailable = newPhysical - prevReserved;
-    await db.execute(
-      `INSERT INTO stock_movements
-         (id, company_id, warehouse_id, product_id, variant_id, movement_type, reference_type, reference_id,
-          quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at, created_by)
-       VALUES (?,?,?,?,?,?,'MANUAL_ADJUSTMENT',?,?,?,?,?,?,?,?)`,
-      [movId, dto.companyId, dto.warehouseId, dto.productId, dto.variantId ?? null,
-       movType, movId, dto.quantity, newPhysical, prevReserved, newAvailable, dto.reason, createdAt, 'local-user']
-    );
-
-    return {
-      id: movId,
-      companyId: dto.companyId,
-      warehouseId: dto.warehouseId,
-      productId: dto.productId,
-      variantId: dto.variantId,
-      type: movType,
-      quantity: dto.quantity,
-      balancePhysicalAfter: newPhysical,
-      referenceType: 'MANUAL_ADJUSTMENT',
-      referenceId: movId,
-      notes: dto.reason,
-      userId: 'local-user',
-      createdAt,
-    };
+      return {
+        id: movId,
+        companyId: dto.companyId,
+        warehouseId: dto.warehouseId,
+        productId: dto.productId,
+        variantId: dto.variantId,
+        type: movType,
+        quantity: dto.quantity,
+        balancePhysicalAfter: newPhysical,
+        referenceType: 'MANUAL_ADJUSTMENT',
+        referenceId: movId,
+        notes: dto.reason,
+        userId: 'local-user',
+        createdAt,
+      };
+    });
   }
 
   async transferStock(dto: TransferStockDTO): Promise<TransferStockResult> {
-    const db = await getDb();
-    const transferId = uuid();
-
-    const originRows = await db.select<any[]>(
-      `SELECT * FROM inventory_stock
-       WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
-       AND (variant_id IS NULL OR variant_id = ?)`,
-      [dto.companyId, dto.originWarehouseId, dto.productId, dto.variantId ?? null]
-    );
-    const origin = originRows[0];
-    if (!origin) throw new Error('No hay registro de stock en el depósito de origen.');
-    const originPhysical = Number(origin.physical_stock);
-    const originReserved = Number(origin.reserved_stock);
-    if (originPhysical - originReserved < dto.quantity) {
-      throw new Error(`Stock insuficiente en origen. Disponible: ${originPhysical - originReserved}`);
+    if (dto.originWarehouseId === dto.destinationWarehouseId) {
+      throw new Error('El depósito de origen y destino no pueden ser el mismo.');
     }
+    return withTransaction(async (db) => {
+      const transferId = uuid();
+      const createdAt = now();
 
-    const newOriginPhysical = originPhysical - dto.quantity;
-    await db.execute(
-      'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
-      [newOriginPhysical, origin.id]
-    );
-
-    const destRows = await db.select<any[]>(
-      `SELECT * FROM inventory_stock
-       WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
-       AND (variant_id IS NULL OR variant_id = ?)`,
-      [dto.companyId, dto.destinationWarehouseId, dto.productId, dto.variantId ?? null]
-    );
-    if (destRows.length > 0) {
-      const dest = destRows[0];
-      await db.execute(
-        'UPDATE inventory_stock SET physical_stock = physical_stock + ? WHERE id = ?',
-        [dto.quantity, dest.id]
+      const originRows = await db.select<any[]>(
+        `SELECT * FROM inventory_stock
+         WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
+         AND variant_id IS ?`,
+        [dto.companyId, dto.originWarehouseId, dto.productId, dto.variantId ?? null]
       );
-    } else {
+      const origin = originRows[0];
+      if (!origin) throw new Error('No hay registro de stock en el depósito de origen.');
+      const originPhysical = Number(origin.physical_stock);
+      const originReserved = Number(origin.reserved_stock);
+      if (originPhysical - originReserved < dto.quantity) {
+        throw new Error(`Stock insuficiente en origen. Disponible: ${originPhysical - originReserved}`);
+      }
+
+      const newOriginPhysical = originPhysical - dto.quantity;
       await db.execute(
-        `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
-         VALUES (?,?,?,?,?,?,0)`,
-        [uuid(), dto.companyId, dto.destinationWarehouseId, dto.productId, dto.variantId ?? null, dto.quantity]
+        'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
+        [newOriginPhysical, origin.id]
       );
-    }
+      await deductLotsFEFO(db, dto.companyId, dto.originWarehouseId, dto.productId, dto.quantity);
 
-    await db.execute(
-      `INSERT INTO stock_movements
-         (id, company_id, warehouse_id, product_id, movement_type, reference_type, reference_id,
-          quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes)
-       VALUES (?,?,?,?,'TRANSFERENCIA_SALIDA','MANUAL_ADJUSTMENT',?,?,?,?,?,?)`,
-      [uuid(), dto.companyId, dto.originWarehouseId, dto.productId, transferId,
-       dto.quantity, newOriginPhysical, originReserved, newOriginPhysical - originReserved,
-       dto.reason ?? 'Transferencia entre depósitos']
-    );
-    const destPhysicalAfter = (destRows[0] ? Number(destRows[0].physical_stock) : 0) + dto.quantity;
-    await db.execute(
-      `INSERT INTO stock_movements
-         (id, company_id, warehouse_id, product_id, movement_type, reference_type, reference_id,
-          quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes)
-       VALUES (?,?,?,?,'TRANSFERENCIA_ENTRADA','MANUAL_ADJUSTMENT',?,?,?,0,?,?)`,
-      [uuid(), dto.companyId, dto.destinationWarehouseId, dto.productId, transferId,
-       dto.quantity, destPhysicalAfter, destPhysicalAfter, dto.reason ?? 'Transferencia entre depósitos']
-    );
+      const destRows = await db.select<any[]>(
+        `SELECT * FROM inventory_stock
+         WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
+         AND variant_id IS ?`,
+        [dto.companyId, dto.destinationWarehouseId, dto.productId, dto.variantId ?? null]
+      );
+      const destReserved = destRows[0] ? Number(destRows[0].reserved_stock) : 0;
+      const destPhysicalAfter = (destRows[0] ? Number(destRows[0].physical_stock) : 0) + dto.quantity;
 
-    const transferNumber = `TRF-${Date.now().toString().slice(-6)}`;
-    return {
-      transferNumber,
-      productId: dto.productId,
-      quantity: dto.quantity,
-      originWarehouseId: dto.originWarehouseId,
-      destinationWarehouseId: dto.destinationWarehouseId,
-      createdAt: now(),
-    };
+      if (destRows.length > 0) {
+        await db.execute(
+          'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
+          [destPhysicalAfter, destRows[0].id]
+        );
+      } else {
+        await db.execute(
+          `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
+           VALUES (?,?,?,?,?,?,0)`,
+          [uuid(), dto.companyId, dto.destinationWarehouseId, dto.productId, dto.variantId ?? null, destPhysicalAfter]
+        );
+      }
+
+      await db.execute(
+        `INSERT INTO stock_movements
+           (id, company_id, warehouse_id, product_id, variant_id, movement_type, reference_type, reference_id,
+            quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at)
+         VALUES (?,?,?,?,?,'TRANSFERENCIA_SALIDA','MANUAL_ADJUSTMENT',?,?,?,?,?,?,?)`,
+        [uuid(), dto.companyId, dto.originWarehouseId, dto.productId, dto.variantId ?? null, transferId,
+         dto.quantity, newOriginPhysical, originReserved, newOriginPhysical - originReserved,
+         dto.reason ?? 'Transferencia entre depósitos', createdAt]
+      );
+
+      await db.execute(
+        `INSERT INTO stock_movements
+           (id, company_id, warehouse_id, product_id, variant_id, movement_type, reference_type, reference_id,
+            quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at)
+         VALUES (?,?,?,?,?,'TRANSFERENCIA_ENTRADA','MANUAL_ADJUSTMENT',?,?,?,?,?,?,?)`,
+        [uuid(), dto.companyId, dto.destinationWarehouseId, dto.productId, dto.variantId ?? null, transferId,
+         dto.quantity, destPhysicalAfter, destReserved, destPhysicalAfter - destReserved,
+         dto.reason ?? 'Transferencia entre depósitos', createdAt]
+      );
+
+      const transferNumber = await nextDocumentNumber(db, dto.companyId, 'TRANSFER', 'TRF');
+      return {
+        transferNumber,
+        productId: dto.productId,
+        quantity: dto.quantity,
+        originWarehouseId: dto.originWarehouseId,
+        destinationWarehouseId: dto.destinationWarehouseId,
+        createdAt,
+      };
+    });
   }
 }

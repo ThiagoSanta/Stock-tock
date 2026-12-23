@@ -67,14 +67,14 @@ export function DashboardPage() {
 
       const db = await getDb();
 
-      const [prods, recentSalesRows, allSalesRows, movsRows] = await Promise.all([
+      const [prods, recentSalesRows, salesSumRows, movsRows] = await Promise.all([
         productRepo.getProductsWithStock(context.companyId),
         db.select<any[]>(
           'SELECT * FROM sales WHERE company_id = ? ORDER BY created_at DESC LIMIT 10',
           [context.companyId]
         ),
-        db.select<any[]>(
-          'SELECT total_amount FROM sales WHERE company_id = ?',
+        db.select<{ total: number }[]>(
+          'SELECT COALESCE(SUM(total_amount), 0) as total FROM sales WHERE company_id = ?',
           [context.companyId]
         ),
         db.select<any[]>(
@@ -89,9 +89,7 @@ export function DashboardPage() {
 
       setProducts(prods);
       setRecentSales(recentSalesRows);
-      setAllSalesTotal(
-        allSalesRows.reduce((acc: number, row: any) => acc + (Number(row.total_amount) || 0), 0)
-      );
+      setAllSalesTotal(Number(salesSumRows?.[0]?.total || 0));
       setRecentMovements(movsRows.map((r: any) => ({ ...r, product: { name: r.product_name } })));
     } catch (err) {
       console.error('Error cargando dashboard:', err);
@@ -167,14 +165,16 @@ export function DashboardPage() {
           </>
         }
         actions={
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => setIsPosOpen(true)}
-            leftIcon={<Plus className="w-4 h-4 text-lime-400 dark:text-lime-600" aria-hidden="true" />}
-          >
-            Venta Rápida (POS)
-          </Button>
+          permissions.canMakeSales ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setIsPosOpen(true)}
+              leftIcon={<Plus className="w-4 h-4 text-lime-400 dark:text-lime-600" aria-hidden="true" />}
+            >
+              Venta Rápida (POS)
+            </Button>
+          ) : undefined
         }
       />
 

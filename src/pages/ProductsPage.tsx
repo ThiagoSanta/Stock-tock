@@ -36,7 +36,7 @@ export function ProductsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [stockFilter, setStockFilter] = useState<'ALL' | 'NORMAL' | 'LOW' | 'OUT'>('ALL');
 
-  const { currentUser } = useUserRole();
+  const { currentUser, permissions } = useUserRole();
   const repo = useMemo(() => new SqliteProductRepository(), []);
   const getProductsUseCase = useMemo(() => new GetProductsWithStockUseCase(repo), [repo]);
   const createProductUseCase = useMemo(() => new CreateProductUseCase(repo), [repo]);
@@ -141,14 +141,15 @@ export function ProductsPage() {
         stockFilter={stockFilter}
         onFilterChange={setStockFilter}
         onOpenCreateModal={() => {
+          if (!permissions.canEditPrices) return;
           setEditingProduct(null);
           setIsModalOpen(true);
         }}
         onOpenPriceList={() => setIsPriceListOpen(true)}
-        onOpenImportModal={() => setIsImportOpen(true)}
+        onOpenImportModal={permissions.canEditPrices ? () => setIsImportOpen(true) : undefined}
         onOpenLabels={() => setIsLabelsOpen(true)}
-        onOpenBulkPriceUpdate={() => setIsBulkUpdateOpen(true)}
-        onOpenCostComparison={() => setIsCostComparisonOpen(true)}
+        onOpenBulkPriceUpdate={permissions.canEditPrices ? () => setIsBulkUpdateOpen(true) : undefined}
+        onOpenCostComparison={permissions.canViewFinancials ? () => setIsCostComparisonOpen(true) : undefined}
       />
 
       {/* Tabla de Productos */}
@@ -156,10 +157,10 @@ export function ProductsPage() {
         products={filteredProducts}
         loading={loading}
         onOpenLots={(prod) => setSelectedProductForLots(prod)}
-        onEditProduct={(prod) => {
+        onEditProduct={permissions.canEditPrices ? (prod) => {
           setEditingProduct(prod);
           setIsModalOpen(true);
-        }}
+        } : undefined}
       />
 
       {/* Modal de Alta / Edición de Producto */}

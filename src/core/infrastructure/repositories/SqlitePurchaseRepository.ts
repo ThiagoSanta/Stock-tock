@@ -1,4 +1,4 @@
-import { getDb, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, nextDocumentNumber, uuid, now } from '@/utils/db/database';
 import { Purchase, PurchaseStatus, Supplier } from '@/core/domain/purchases/types';
 import {
   IPurchaseRepository,
@@ -56,107 +56,171 @@ export class SqlitePurchaseRepository implements IPurchaseRepository {
   async findPurchases(companyId: string, status?: PurchaseStatus): Promise<Purchase[]> {
     const db = await getDb();
     const sql = status
-      ? 'SELECT id FROM purchases WHERE company_id = ? AND status = ? ORDER BY created_at DESC'
-      : 'SELECT id FROM purchases WHERE company_id = ? ORDER BY created_at DESC';
+      ? `SELECT p.*, pi.id as item_id, pi.product_id, pi.variant_id, pi.product_name,
+                pi.quantity_ordered, pi.quantity_received, pi.unit_cost, pi.subtotal
+         FROM purchases p
+         LEFT JOIN purchase_items pi ON pi.purchase_id = p.id
+         WHERE p.company_id = ? AND p.status = ?
+         ORDER BY p.created_at DESC`
+      : `SELECT p.*, pi.id as item_id, pi.product_id, pi.variant_id, pi.product_name,
+                pi.quantity_ordered, pi.quantity_received, pi.unit_cost, pi.subtotal
+         FROM purchases p
+         LEFT JOIN purchase_items pi ON pi.purchase_id = p.id
+         WHERE p.company_id = ?
+         ORDER BY p.created_at DESC`;
     const rows = await db.select<any[]>(sql, status ? [companyId, status] : [companyId]);
-    const result: Purchase[] = [];
+    const map = new Map<string, Purchase>();
     for (const r of rows || []) {
-      const p = await this.findById(r.id);
-      if (p) result.push(p);
+      let p = map.get(r.id);
+      if (!p) {
+        p = {
+          id: r.id,
+          companyId: r.company_id,
+          warehouseId: r.warehouse_id,
+          supplierId: r.supplier_id ?? undefined,
+          supplierName: r.supplier_name || '',
+          purchaseNumber: r.purchase_number,
+          status: r.status as PurchaseStatus,
+          totalAmount: Number(r.total_amount),
+          notes: r.notes ?? undefined,
+          receivedAt: r.received_at ?? undefined,
+          createdAt: r.created_at,
+          updatedAt: r.updated_at || r.created_at,
+          items: [],
+        };
+        map.set(r.id, p);
+      }
+      if (r.item_id) {
+        p.items.push({
+          id: r.item_id,
+          purchaseId: r.id,
+          productId: r.product_id,
+          variantId: r.variant_id ?? undefined,
+          productName: r.product_name || '',
+          quantityOrdered: Number(r.quantity_ordered),
+          quantityReceived: Number(r.quantity_received),
+          unitCost: Number(r.unit_cost),
+          subtotal: Number(r.subtotal),
+        });
+      }
     }
-    return result;
+    return Array.from(map.values());
   }
 
   async createPurchase(dto: CreatePurchaseDTO): Promise<Purchase> {
-    const db = await getDb();
-    const id = uuid();
-    const purchaseNumber = `OC-${Date.now().toString().slice(-6)}`;
-    const totalAmount = dto.items.reduce((s, i) => s + i.quantityOrdered * i.unitCost, 0);
+    const id = await withTransaction(async (db) => {
+      const newId = uuid();
+      const purchaseNumber = await nextDocumentNumber(db, dto.companyId, 'PURCHASE', 'OC');
+      const totalAmount = dto.items.reduce((s, i) => s + i.quantityOrdered * i.unitCost, 0);
 
-    await db.execute(
-      `INSERT INTO purchases (id, company_id, warehouse_id, supplier_id, supplier_name, purchase_number,
-         status, total_amount, notes)
-       VALUES (?,?,?,?,?,?,?,?,?)`,
-      [id, dto.companyId, dto.warehouseId, dto.supplierId ?? null, dto.supplierName,
-       purchaseNumber, 'EMITIDA', totalAmount, dto.notes ?? null]
-    );
-
-    for (const item of dto.items) {
       await db.execute(
-        `INSERT INTO purchase_items (id, purchase_id, product_id, variant_id, product_name,
-           quantity_ordered, quantity_received, unit_cost, subtotal)
-         VALUES (?,?,?,?,?,?,0,?,?)`,
-        [uuid(), id, item.productId, item.variantId ?? null, item.productName,
-         item.quantityOrdered, item.unitCost, item.quantityOrdered * item.unitCost]
+        `INSERT INTO purchases (id, company_id, warehouse_id, supplier_id, supplier_name, purchase_number,
+           status, total_amount, notes)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+        [newId, dto.companyId, dto.warehouseId, dto.supplierId ?? null, dto.supplierName,
+         purchaseNumber, 'EMITIDA', totalAmount, dto.notes ?? null]
       );
-    }
+
+      for (const item of dto.items) {
+        await db.execute(
+          `INSERT INTO purchase_items (id, purchase_id, product_id, variant_id, product_name,
+             quantity_ordered, quantity_received, unit_cost, subtotal)
+           VALUES (?,?,?,?,?,?,0,?,?)`,
+          [uuid(), newId, item.productId, item.variantId ?? null, item.productName,
+           item.quantityOrdered, item.unitCost, item.quantityOrdered * item.unitCost]
+        );
+      }
+      return newId;
+    });
 
     return (await this.findById(id))!;
   }
 
   async receivePurchase(purchaseId: string, companyId: string): Promise<Purchase> {
-    const db = await getDb();
-    const purchase = await this.findById(purchaseId);
-    if (!purchase) throw new Error('Orden de compra no encontrada.');
-    if (purchase.status === 'RECEPCION_TOTAL') throw new Error('Esta orden ya fue recibida.');
-
-    for (const item of purchase.items) {
-      const stockRows = await db.select<any[]>(
-        `SELECT * FROM inventory_stock
-         WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
-         AND (variant_id IS NULL OR variant_id = ?)`,
-        [companyId, purchase.warehouseId, item.productId, item.variantId ?? null]
+    await withTransaction(async (db) => {
+      const rows = await db.select<any[]>(
+        `SELECT p.*, pi.id as item_id, pi.product_id, pi.variant_id, pi.product_name,
+                pi.quantity_ordered, pi.quantity_received, pi.unit_cost, pi.subtotal
+         FROM purchases p
+         LEFT JOIN purchase_items pi ON pi.purchase_id = p.id
+         WHERE p.id = ?`,
+        [purchaseId]
       );
+      if (!rows || rows.length === 0) throw new Error('Orden de compra no encontrada.');
+      const r0 = rows[0];
+      if (r0.company_id !== companyId) throw new Error('Orden de compra no pertenece a esta empresa.');
+      if (r0.status === 'RECEPCION_TOTAL') throw new Error('Esta orden ya fue recibida.');
+      if (r0.status === 'CANCELADA') throw new Error('No se puede recibir una orden de compra cancelada.');
 
-      let newPhysical: number;
-      if (stockRows.length > 0) {
-        newPhysical = Number(stockRows[0].physical_stock) + item.quantityOrdered;
-        await db.execute(
-          'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
-          [newPhysical, stockRows[0].id]
+      const receivedAt = now();
+      for (const item of rows) {
+        if (!item.item_id) continue;
+        const qtyOrdered = Number(item.quantity_ordered);
+        const unitCost = Number(item.unit_cost);
+
+        // Calcular stock físico total en toda la empresa antes del ingreso (para PPP real multidepósito)
+        const totalCompanyStockRows = await db.select<{ total_qty: number }[]>(
+          `SELECT COALESCE(SUM(physical_stock), 0) as total_qty
+           FROM inventory_stock
+           WHERE company_id = ? AND product_id = ?`,
+          [companyId, item.product_id]
         );
-      } else {
-        newPhysical = item.quantityOrdered;
+        const prevCompanyQty = Number(totalCompanyStockRows?.[0]?.total_qty ?? 0);
+
+        const stockRows = await db.select<any[]>(
+          `SELECT * FROM inventory_stock
+           WHERE company_id = ? AND warehouse_id = ? AND product_id = ?
+           AND variant_id IS ?`,
+          [companyId, r0.warehouse_id, item.product_id, item.variant_id ?? null]
+        );
+
+        let newPhysical: number;
+        const reserved = stockRows.length > 0 ? Number(stockRows[0].reserved_stock || 0) : 0;
+        if (stockRows.length > 0) {
+          newPhysical = Number(stockRows[0].physical_stock) + qtyOrdered;
+          await db.execute(
+            'UPDATE inventory_stock SET physical_stock = ? WHERE id = ?',
+            [newPhysical, stockRows[0].id]
+          );
+        } else {
+          newPhysical = qtyOrdered;
+          await db.execute(
+            `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
+             VALUES (?,?,?,?,?,?,0)`,
+            [uuid(), companyId, r0.warehouse_id, item.product_id, item.variant_id ?? null, newPhysical]
+          );
+        }
+
+        const prodRows = await db.select<any[]>('SELECT cost_price FROM products WHERE id = ?', [item.product_id]);
+        if (prodRows.length > 0) {
+          const prevCost = Number(prodRows[0].cost_price || 0);
+          const ppp = prevCompanyQty > 0
+            ? (prevCost * prevCompanyQty + unitCost * qtyOrdered) / (prevCompanyQty + qtyOrdered)
+            : unitCost;
+          await db.execute('UPDATE products SET cost_price = ? WHERE id = ?', [ppp, item.product_id]);
+        }
+
         await db.execute(
-          `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
-           VALUES (?,?,?,?,?,?,0)`,
-          [uuid(), companyId, purchase.warehouseId, item.productId, item.variantId ?? null, newPhysical]
+          `INSERT INTO stock_movements
+             (id, company_id, warehouse_id, product_id, variant_id, movement_type,
+              reference_type, reference_id, quantity, balance_physical_after,
+              balance_reserved_after, balance_available_after, unit_cost, created_at)
+           VALUES (?,?,?,?,?,'INGRESO_COMPRA','PURCHASE',?,?,?,?,?,?,?)`,
+          [uuid(), companyId, r0.warehouse_id, item.product_id, item.variant_id ?? null,
+           purchaseId, qtyOrdered, newPhysical, reserved, newPhysical - reserved, unitCost, receivedAt]
         );
       }
-
-      const prodRows = await db.select<any[]>('SELECT * FROM products WHERE id = ?', [item.productId]);
-      if (prodRows.length > 0) {
-        const prod = prodRows[0];
-        const prevCost = Number(prod.cost_price);
-        const prevQty = stockRows.length > 0 ? Number(stockRows[0].physical_stock) : 0;
-        const newQty = item.quantityOrdered;
-        const ppp = prevQty > 0
-          ? (prevCost * prevQty + item.unitCost * newQty) / (prevQty + newQty)
-          : item.unitCost;
-        await db.execute('UPDATE products SET cost_price = ? WHERE id = ?', [ppp, item.productId]);
-      }
-
-      await db.execute(
-        `INSERT INTO stock_movements
-           (id, company_id, warehouse_id, product_id, variant_id, movement_type,
-            reference_type, reference_id, quantity, balance_physical_after,
-            balance_reserved_after, balance_available_after, unit_cost)
-         VALUES (?,?,?,?,?,'INGRESO_COMPRA','PURCHASE',?,?,?,0,?,?)`,
-        [uuid(), companyId, purchase.warehouseId, item.productId, item.variantId ?? null,
-         purchaseId, item.quantityOrdered, newPhysical, newPhysical, item.unitCost]
-      );
 
       await db.execute(
         'UPDATE purchase_items SET quantity_received = quantity_ordered WHERE purchase_id = ?',
         [purchaseId]
       );
-    }
 
-    const receivedAt = now();
-    await db.execute(
-      'UPDATE purchases SET status = ?, received_at = ?, updated_at = ? WHERE id = ?',
-      ['RECEPCION_TOTAL', receivedAt, receivedAt, purchaseId]
-    );
+      await db.execute(
+        'UPDATE purchases SET status = ?, received_at = ?, updated_at = ? WHERE id = ?',
+        ['RECEPCION_TOTAL', receivedAt, receivedAt, purchaseId]
+      );
+    });
 
     return (await this.findById(purchaseId))!;
   }

@@ -75,11 +75,12 @@ export function InventoryPage() {
   const handleConfirmAdjust = async (
     dto: Parameters<typeof adjustStockUseCase.execute>[0]
   ) => {
-    if (!companyId || !warehouseId) throw new Error('Empresa o depósito no configurado.');
+    const targetWarehouseId = selectedStockItem?.warehouseId || warehouseId;
+    if (!companyId || !targetWarehouseId) throw new Error('Empresa o depósito no configurado.');
     await adjustStockUseCase.execute({
       ...dto,
       companyId,
-      warehouseId,
+      warehouseId: targetWarehouseId,
     });
     await loadData();
   };

@@ -9,7 +9,31 @@ import {
   Loader2,
   Boxes,
 } from 'lucide-react';
-import { getDb, uuid, now } from '@/utils/db/database';
+import { withTransaction, uuid, now } from '@/utils/db/database';
+
+function parseCsvLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result;
+}
 
 interface ParsedProductRow {
   sku: string;
@@ -117,7 +141,7 @@ export function ProductImportModal({
         const rawLine = lines[i];
         if (!rawLine.trim()) continue;
 
-        const cols = rawLine.split(delimiter).map((c) => c.trim().replace(/^"|"$/g, ''));
+        const cols = parseCsvLine(rawLine, delimiter);
         const errors: string[] = [];
 
         const sku = cols[skuIdx] || '';
@@ -139,6 +163,7 @@ export function ProductImportModal({
 
         if (!name) errors.push('Falta Nombre');
         if (isNaN(salePrice) || salePrice <= 0) errors.push('Precio de venta inválido');
+        if (costPrice < 0 || minStockAlert < 0 || initialStock < 0) errors.push('Valores numéricos negativos');
 
         parsedRows.push({
           sku,
@@ -173,102 +198,111 @@ export function ProductImportModal({
     setGeneralError(null);
 
     try {
-      const db = await getDb();
-
-      // 1. Resolver o crear categorías
-      const uniqueCategoryNames = Array.from(new Set(validRows.map((r) => r.category.trim()))).filter(Boolean);
-      const existingCategories = await db.select<{ id: string; name: string }[]>(
-        'SELECT id, name FROM categories WHERE company_id = ?',
-        [companyId]
-      );
-
-      const categoryMap = new Map<string, string>();
-      (existingCategories || []).forEach((c) => {
-        categoryMap.set(c.name.toLowerCase(), c.id);
-      });
-
-      for (const catName of uniqueCategoryNames) {
-        if (!categoryMap.has(catName.toLowerCase())) {
-          const catId = uuid();
-          const slug = catName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'cat-' + Date.now();
-          await db.execute(
-            'INSERT INTO categories (id, company_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)',
-            [catId, companyId, catName, slug, now()]
-          );
-          categoryMap.set(catName.toLowerCase(), catId);
-        }
-      }
-
-      // 2. Insertar productos en SQLite
       let initialStockCounter = 0;
 
-      for (const row of validRows) {
-        const catId = categoryMap.get(row.category.toLowerCase()) || null;
-        const prodId = uuid();
-
-        // Upsert producto por company_id+sku
-        await db.execute(
-          `INSERT INTO products (id, company_id, category_id, sku, name, barcode, unit_of_measure, cost_price, sale_price, min_stock_alert, active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-           ON CONFLICT(company_id, sku) DO UPDATE SET
-             name = excluded.name,
-             category_id = excluded.category_id,
-             barcode = excluded.barcode,
-             cost_price = excluded.cost_price,
-             sale_price = excluded.sale_price,
-             min_stock_alert = excluded.min_stock_alert,
-             updated_at = excluded.updated_at`,
-          [
-            prodId,
-            companyId,
-            catId,
-            row.sku,
-            row.name,
-            row.barcode || null,
-            row.unit || 'UNIDAD',
-            row.costPrice,
-            row.salePrice,
-            row.minStockAlert,
-            now(),
-            now(),
-          ]
+      await withTransaction(async (db) => {
+        // 1. Resolver o crear categorías
+        const uniqueCategoryNames = Array.from(new Set(validRows.map((r) => r.category.trim()))).filter(Boolean);
+        const existingCategories = await db.select<{ id: string; name: string }[]>(
+          'SELECT id, name FROM categories WHERE company_id = ?',
+          [companyId]
         );
 
-        // Obtener el id real (podría ser el existente en caso de conflict)
-        const existing = await db.select<{ id: string }[]>(
-          'SELECT id FROM products WHERE company_id = ? AND sku = ?',
-          [companyId, row.sku]
-        );
-        const realProdId = existing?.[0]?.id || prodId;
+        const categoryMap = new Map<string, string>();
+        (existingCategories || []).forEach((c) => {
+          categoryMap.set(c.name.toLowerCase(), c.id);
+        });
 
-        // 3. Asentar stock inicial si corresponde
-        if (row.initialStock > 0 && defaultWarehouseId) {
-          initialStockCounter++;
+        for (const catName of uniqueCategoryNames) {
+          if (!categoryMap.has(catName.toLowerCase())) {
+            const catId = uuid();
+            const slug = catName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'cat-' + Date.now();
+            await db.execute(
+              'INSERT INTO categories (id, company_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)',
+              [catId, companyId, catName, slug, now()]
+            );
+            categoryMap.set(catName.toLowerCase(), catId);
+          }
+        }
 
-          // Upsert en inventory_stock
+        // 2. Insertar productos en SQLite
+        for (const row of validRows) {
+          const catId = categoryMap.get(row.category.toLowerCase()) || null;
+          const prodId = uuid();
+          const timestamp = now();
+
           await db.execute(
-            `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, physical_stock, reserved_stock, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-             ON CONFLICT(company_id, warehouse_id, product_id) DO UPDATE SET
-               physical_stock = excluded.physical_stock,
+            `INSERT INTO products (id, company_id, category_id, sku, name, barcode, unit_of_measure, cost_price, sale_price, min_stock_alert, active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+             ON CONFLICT(company_id, sku) DO UPDATE SET
+               name = excluded.name,
+               category_id = excluded.category_id,
+               barcode = excluded.barcode,
+               cost_price = excluded.cost_price,
+               sale_price = excluded.sale_price,
+               min_stock_alert = excluded.min_stock_alert,
                updated_at = excluded.updated_at`,
-            [uuid(), companyId, defaultWarehouseId, realProdId, row.initialStock, now(), now()]
-          );
-
-          // Movimiento inicial en Kardex
-          await db.execute(
-            `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, quantity,
-              balance_physical_after, balance_reserved_after, balance_available_after, unit_cost,
-              reference_type, notes, created_at)
-             VALUES (?, ?, ?, ?, 'INGRESO_AJUSTE', ?, ?, 0, ?, ?, 'INVENTORY_IMPORT', ?, ?)`,
             [
-              uuid(), companyId, defaultWarehouseId, realProdId,
-              row.initialStock, row.initialStock, row.initialStock,
-              row.costPrice, 'Carga masiva de stock inicial desde planilla CSV', now(),
+              prodId,
+              companyId,
+              catId,
+              row.sku,
+              row.name,
+              row.barcode || null,
+              row.unit || 'UNIDAD',
+              row.costPrice,
+              row.salePrice,
+              row.minStockAlert,
+              timestamp,
+              timestamp,
             ]
           );
+
+          const existing = await db.select<{ id: string }[]>(
+            'SELECT id FROM products WHERE company_id = ? AND sku = ?',
+            [companyId, row.sku]
+          );
+          const realProdId = existing?.[0]?.id || prodId;
+
+          // 3. Asentar stock inicial si corresponde
+          if (row.initialStock > 0 && defaultWarehouseId) {
+            initialStockCounter++;
+
+            const stockRows = await db.select<{ id: string; reserved_stock: number }[]>(
+              `SELECT id, reserved_stock FROM inventory_stock
+               WHERE company_id = ? AND warehouse_id = ? AND product_id = ? AND variant_id IS NULL`,
+              [companyId, defaultWarehouseId, realProdId]
+            );
+
+            let reserved = 0;
+            if (stockRows && stockRows.length > 0) {
+              reserved = Number(stockRows[0].reserved_stock || 0);
+              await db.execute(
+                `UPDATE inventory_stock SET physical_stock = ?, updated_at = ? WHERE id = ?`,
+                [row.initialStock, timestamp, stockRows[0].id]
+              );
+            } else {
+              await db.execute(
+                `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock, updated_at)
+                 VALUES (?, ?, ?, ?, NULL, ?, 0, ?)`,
+                [uuid(), companyId, defaultWarehouseId, realProdId, row.initialStock, timestamp]
+              );
+            }
+
+            await db.execute(
+              `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, quantity,
+                balance_physical_after, balance_reserved_after, balance_available_after, unit_cost,
+                reference_type, notes, created_at)
+               VALUES (?, ?, ?, ?, 'INGRESO_AJUSTE', ?, ?, ?, ?, ?, 'INVENTORY_IMPORT', ?, ?)`,
+              [
+                uuid(), companyId, defaultWarehouseId, realProdId,
+                row.initialStock, row.initialStock, reserved, row.initialStock - reserved,
+                row.costPrice, 'Carga masiva de stock inicial desde planilla CSV', timestamp,
+              ]
+            );
+          }
         }
-      }
+      });
 
       setResultSummary({
         inserted: validRows.length,

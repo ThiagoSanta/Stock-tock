@@ -15,6 +15,8 @@ export interface CreateDirectSaleDTO {
   customerName?: string;
   customerId?: string;
   paymentMethod: PaymentMethod;
+  discountAmount?: number;
+  cashShiftId?: string;
   notes?: string;
   items: CreateSaleItemDTO[];
 }

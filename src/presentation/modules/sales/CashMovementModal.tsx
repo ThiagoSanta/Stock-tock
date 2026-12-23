@@ -10,7 +10,7 @@ import {
   Loader2,
   Receipt,
 } from 'lucide-react';
-import { getDb, uuid, now } from '@/utils/db/database';
+import { withTransaction, nextDocumentNumber, uuid, now } from '@/utils/db/database';
 
 export interface CashMovement {
   id: string;
@@ -91,32 +91,41 @@ export function CashMovementModal({
     setError(null);
 
     try {
-      const db = await getDb();
-      const voucherNumber = `MOV-${Math.floor(100000 + Math.random() * 900000)}`;
       const activeCategoryList = movementType === 'EGRESO' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
       const catObj = activeCategoryList.find((c) => c.id === category);
       const categoryLabel = catObj?.label || category;
       const trimmedDesc = description.trim();
       const respName = responsibleName.trim() || 'Caja Mostrador';
 
-      await db.execute(
-        `INSERT INTO cash_movements
-           (id, company_id, type, movement_type, category, amount, concept, description, voucher_number, responsible_name, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          uuid(),
-          companyId,
-          movementType,
-          movementType,
-          category,
-          numAmount,
-          trimmedDesc,
-          trimmedDesc,
-          voucherNumber,
-          respName,
-          now(),
-        ]
-      );
+      const voucherNumber = await withTransaction(async (db) => {
+        const shiftRows = await db.select<{ id: string }[]>(
+          "SELECT id FROM cash_shifts WHERE company_id = ? AND status = 'ABIERTO' ORDER BY opened_at DESC LIMIT 1",
+          [companyId]
+        );
+        const activeShiftId = shiftRows?.[0]?.id ?? null;
+        const vNum = await nextDocumentNumber(db, companyId, 'CASH_MOVEMENT', 'MOV');
+
+        await db.execute(
+          `INSERT INTO cash_movements
+             (id, company_id, cash_shift_id, type, movement_type, category, amount, concept, description, voucher_number, responsible_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            uuid(),
+            companyId,
+            activeShiftId,
+            movementType,
+            movementType,
+            category,
+            numAmount,
+            trimmedDesc,
+            trimmedDesc,
+            vNum,
+            respName,
+            now(),
+          ]
+        );
+        return vNum;
+      });
 
       setReceiptGenerated({
         voucherNumber,

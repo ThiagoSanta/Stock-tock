@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Layers, Plus, Trash2, AlertTriangle, ChevronDown, Calendar } from 'lucide-react';
-import { getDb, uuid, now } from '@/utils/db/database';
+import { getDb, withTransaction, uuid, now } from '@/utils/db/database';
 import { getCompanyContext } from '@/utils/db/companyContext';
 
 interface StockLot {
@@ -128,24 +128,72 @@ export function LotManagementModal({
 
     setSaving(true);
     try {
-      const db = await getDb();
-      await db.execute(
-        `INSERT INTO stock_lots (id, company_id, warehouse_id, product_id, lot_number, expiry_date, initial_quantity, current_quantity, unit_cost, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          uuid(),
-          companyId,
-          form.warehouse_id,
-          productId,
-          form.lot_number.trim().toUpperCase(),
-          form.expiry_date || null,
-          parseFloat(form.initial_quantity),
-          parseFloat(form.initial_quantity),
-          parseFloat(form.unit_cost) || 0,
-          form.notes.trim() || null,
-          now(),
-        ]
-      );
+      const qty = parseFloat(form.initial_quantity);
+      const cost = parseFloat(form.unit_cost) || 0;
+      const lotId = uuid();
+      const createdAt = now();
+
+      await withTransaction(async (db) => {
+        await db.execute(
+          `INSERT INTO stock_lots (id, company_id, warehouse_id, product_id, lot_number, expiry_date, initial_quantity, current_quantity, unit_cost, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            lotId,
+            companyId,
+            form.warehouse_id,
+            productId,
+            form.lot_number.trim().toUpperCase(),
+            form.expiry_date || null,
+            qty,
+            qty,
+            cost,
+            form.notes.trim() || null,
+            createdAt,
+          ]
+        );
+
+        // Sincronizar stock físico en inventory_stock y registrar movimiento en Kardex
+        const stockRows = await db.select<any[]>(
+          `SELECT id, physical_stock, reserved_stock FROM inventory_stock
+           WHERE company_id = ? AND warehouse_id = ? AND product_id = ? AND variant_id IS NULL`,
+          [companyId, form.warehouse_id, productId]
+        );
+        const prevPhysical = stockRows[0] ? Number(stockRows[0].physical_stock || 0) : 0;
+        const reserved = stockRows[0] ? Number(stockRows[0].reserved_stock || 0) : 0;
+        const newPhysical = prevPhysical + qty;
+
+        if (stockRows.length > 0) {
+          await db.execute('UPDATE inventory_stock SET physical_stock = ? WHERE id = ?', [newPhysical, stockRows[0].id]);
+        } else {
+          await db.execute(
+            `INSERT INTO inventory_stock (id, company_id, warehouse_id, product_id, variant_id, physical_stock, reserved_stock)
+             VALUES (?, ?, ?, ?, NULL, ?, 0)`,
+            [uuid(), companyId, form.warehouse_id, productId, newPhysical]
+          );
+        }
+
+        await db.execute(
+          `INSERT INTO stock_movements
+             (id, company_id, warehouse_id, product_id, movement_type, reference_type, reference_id,
+              quantity, balance_physical_after, balance_reserved_after, balance_available_after, unit_cost, notes, created_at)
+           VALUES (?, ?, ?, ?, 'INGRESO_AJUSTE', 'STOCK_LOT', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            uuid(),
+            companyId,
+            form.warehouse_id,
+            productId,
+            lotId,
+            qty,
+            newPhysical,
+            reserved,
+            newPhysical - reserved,
+            cost,
+            `Alta de lote ${form.lot_number.trim().toUpperCase()}`,
+            createdAt,
+          ]
+        );
+      });
+
       setForm({ lot_number: '', expiry_date: '', initial_quantity: '', unit_cost: '', warehouse_id: defaultWarehouseId, notes: '' });
       setShowForm(false);
       await loadLots();
@@ -156,11 +204,50 @@ export function LotManagementModal({
     }
   };
 
-  const handleDeleteLot = async (lotId: string) => {
-    if (!confirm('¿Eliminar este lote? Esta acción no se puede deshacer.')) return;
-    const db = await getDb();
-    await db.execute('DELETE FROM stock_lots WHERE id = ?', [lotId]);
-    await loadLots();
+  const handleDeleteLot = async (lot: StockLot) => {
+    try {
+      await withTransaction(async (db) => {
+        if (lot.current_quantity > 0) {
+          const stockRows = await db.select<any[]>(
+            `SELECT id, physical_stock, reserved_stock FROM inventory_stock
+             WHERE company_id = ? AND warehouse_id = ? AND product_id = ? AND variant_id IS NULL`,
+            [companyId, lot.warehouse_id, productId]
+          );
+          if (stockRows.length > 0) {
+            const prevPhysical = Number(stockRows[0].physical_stock || 0);
+            const reserved = Number(stockRows[0].reserved_stock || 0);
+            const deduct = Math.min(lot.current_quantity, Math.max(0, prevPhysical - reserved));
+            const newPhysical = prevPhysical - deduct;
+            if (deduct > 0) {
+              await db.execute('UPDATE inventory_stock SET physical_stock = ? WHERE id = ?', [newPhysical, stockRows[0].id]);
+              await db.execute(
+                `INSERT INTO stock_movements
+                   (id, company_id, warehouse_id, product_id, movement_type, reference_type, reference_id,
+                    quantity, balance_physical_after, balance_reserved_after, balance_available_after, notes, created_at)
+                 VALUES (?, ?, ?, ?, 'SALIDA_AJUSTE', 'STOCK_LOT', ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  uuid(),
+                  companyId,
+                  lot.warehouse_id,
+                  productId,
+                  lot.id,
+                  deduct,
+                  newPhysical,
+                  reserved,
+                  newPhysical - reserved,
+                  `Baja de lote ${lot.lot_number}`,
+                  now(),
+                ]
+              );
+            }
+          }
+        }
+        await db.execute('DELETE FROM stock_lots WHERE id = ?', [lot.id]);
+      });
+      await loadLots();
+    } catch (err: any) {
+      setError(err.message || 'Error al eliminar lote.');
+    }
   };
 
   // Sort FIFO by expiry (nulls last)
@@ -233,7 +320,7 @@ export function LotManagementModal({
                       </td>
                       <td className="px-3 py-2 text-center">
                         <button
-                          onClick={() => handleDeleteLot(lot.id)}
+                          onClick={() => handleDeleteLot(lot)}
                           className="p-1 rounded text-zinc-400 dark:text-zinc-500 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
                           title="Eliminar lote"
                         >

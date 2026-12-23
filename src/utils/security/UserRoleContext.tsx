@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { UserRole, UserProfile, RolePermissions, ROLE_PERMISSIONS } from '@/core/domain/security/types';
 import { AuditService } from '@/core/application/services/AuditService';
 import { getCompanyContext } from '@/utils/db/companyContext';
+import { getDb, uuid } from '@/utils/db/database';
 import { useAuth } from '@/utils/security/AuthContext';
 
 export const ROLE_AVATAR_COLORS: Record<UserRole, string> = {
@@ -10,38 +11,48 @@ export const ROLE_AVATAR_COLORS: Record<UserRole, string> = {
   WAREHOUSE: 'bg-amber-600',
 };
 
-export const DEFAULT_PROFILES: UserProfile[] = [
+export interface OperatorProfile extends UserProfile {
+  hasPin?: boolean;
+}
+
+export const DEFAULT_PROFILES: OperatorProfile[] = [
   {
-    id: 'user-admin',
-    name: 'Admin / Gerencia',
+    id: 'user-owner-1',
+    name: 'Socio 1 (Dueño)',
     role: 'ADMIN',
-    email: 'gerencia@empresa.com',
     avatarColor: 'bg-slate-900',
+    hasPin: false,
   },
   {
-    id: 'user-cashier-1',
-    name: 'Cajero Mostrador (Turno 1)',
-    role: 'CASHIER',
-    email: 'caja1@empresa.com',
-    avatarColor: 'bg-emerald-600',
-  },
-  {
-    id: 'user-warehouse-1',
-    name: 'Encargado Depósito Central',
-    role: 'WAREHOUSE',
-    email: 'deposito@empresa.com',
-    avatarColor: 'bg-amber-600',
+    id: 'user-owner-2',
+    name: 'Socio 2 (Dueño)',
+    role: 'ADMIN',
+    avatarColor: 'bg-zinc-700',
+    hasPin: false,
   },
 ];
 
+async function hashPin(pin: string): Promise<string> {
+  const clean = pin.trim();
+  if (!clean) return '';
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const data = new TextEncoder().encode(`stocktock:${clean}`);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return clean;
+}
+
 interface UserRoleContextType {
-  currentUser: UserProfile;
+  currentUser: OperatorProfile;
   permissions: RolePermissions;
-  availableProfiles: UserProfile[];
-  switchProfile: (profile: UserProfile) => Promise<void>;
-  createProfile: (profile: Omit<UserProfile, 'id'>) => void;
-  updateProfile: (id: string, updates: Partial<Omit<UserProfile, 'id'>>) => void;
-  deleteProfile: (id: string) => boolean;
+  availableProfiles: OperatorProfile[];
+  switchProfile: (profile: OperatorProfile, pin?: string) => Promise<void>;
+  createProfile: (profile: Omit<OperatorProfile, 'id'> & { pin?: string }) => Promise<void>;
+  updateProfile: (id: string, updates: Partial<Omit<OperatorProfile, 'id'>> & { pin?: string }) => Promise<void>;
+  deleteProfile: (id: string) => Promise<boolean>;
 }
 
 const UserRoleContext = createContext<UserRoleContextType | undefined>(undefined);
@@ -49,28 +60,67 @@ const UserRoleContext = createContext<UserRoleContextType | undefined>(undefined
 export function UserRoleProvider({ children }: { children: React.ReactNode }) {
   const { user, membership } = useAuth();
 
-  const [profiles, setProfiles] = useState<UserProfile[]>(() => {
-    try {
-      const saved = localStorage.getItem('stocktock_user_profiles');
-      return saved ? JSON.parse(saved) : DEFAULT_PROFILES;
-    } catch {
-      return DEFAULT_PROFILES;
-    }
-  });
-
-  const [currentUser, setCurrentUser] = useState<UserProfile>(() => {
+  const [profiles, setProfiles] = useState<OperatorProfile[]>(DEFAULT_PROFILES);
+  const [pinHashes, setPinHashes] = useState<Record<string, string>>({});
+  const [currentUser, setCurrentUser] = useState<OperatorProfile>(() => {
     try {
       const saved = localStorage.getItem('stocktock_active_profile');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        const match = profiles.find((p) => p.id === parsed.id);
-        if (match) return match;
-      }
+      if (saved) return JSON.parse(saved);
     } catch {
       // Fallback
     }
-    return profiles[0] || DEFAULT_PROFILES[0];
+    return DEFAULT_PROFILES[0];
   });
+
+  // Cargar perfiles nominales desde SQLite (y migrar si la tabla está vacía)
+  useEffect(() => {
+    (async () => {
+      try {
+        const ctx = await getCompanyContext();
+        if (!ctx?.companyId) return;
+        const db = await getDb();
+        let rows = await db.select<any[]>(
+          'SELECT * FROM users WHERE company_id = ? AND active = 1 ORDER BY created_at ASC',
+          [ctx.companyId]
+        );
+
+        if (!rows || rows.length === 0) {
+          for (const def of DEFAULT_PROFILES) {
+            await db.execute(
+              `INSERT OR IGNORE INTO users (id, company_id, name, role, pin_hash, avatar_color, active)
+               VALUES (?, ?, ?, ?, NULL, ?, 1)`,
+              [def.id, ctx.companyId, def.name, def.role, def.avatarColor]
+            );
+          }
+          rows = await db.select<any[]>(
+            'SELECT * FROM users WHERE company_id = ? AND active = 1 ORDER BY created_at ASC',
+            [ctx.companyId]
+          );
+        }
+
+        const loaded: OperatorProfile[] = [];
+        const hashes: Record<string, string> = {};
+        for (const r of rows || []) {
+          loaded.push({
+            id: r.id,
+            name: r.name,
+            role: (r.role || 'ADMIN') as UserRole,
+            avatarColor: r.avatar_color || ROLE_AVATAR_COLORS[(r.role as UserRole) || 'ADMIN'],
+            hasPin: Boolean(r.pin_hash),
+          });
+          if (r.pin_hash) hashes[r.id] = r.pin_hash;
+        }
+
+        if (loaded.length > 0) {
+          setProfiles(loaded);
+          setPinHashes(hashes);
+          setCurrentUser((prev) => loaded.find((p) => p.id === prev.id) || loaded[0]);
+        }
+      } catch (err) {
+        console.warn('[UserRoleContext] Error cargando operadores desde SQLite:', err);
+      }
+    })();
+  }, []);
 
   // Sincronizar con el rol real verificado en base de datos cuando exista membresía remota
   useEffect(() => {
@@ -87,7 +137,15 @@ export function UserRoleProvider({ children }: { children: React.ReactNode }) {
 
   const permissions = ROLE_PERMISSIONS[currentUser.role] || ROLE_PERMISSIONS.CASHIER;
 
-  const switchProfile = useCallback(async (newProfile: UserProfile) => {
+  const switchProfile = useCallback(async (newProfile: OperatorProfile, pin?: string) => {
+    const expectedHash = pinHashes[newProfile.id];
+    if (expectedHash) {
+      const providedHash = await hashPin(pin || '');
+      if (providedHash !== expectedHash) {
+        throw new Error('PIN incorrecto para el operador seleccionado.');
+      }
+    }
+
     const oldName = currentUser.name;
     const oldRole = currentUser.role;
     setCurrentUser(newProfile);
@@ -113,37 +171,77 @@ export function UserRoleProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Silencioso
     }
-  }, [currentUser.name, currentUser.role]);
+  }, [currentUser.name, currentUser.role, pinHashes]);
 
-  const createProfile = useCallback((profileData: Omit<UserProfile, 'id'>) => {
-    const newProfile: UserProfile = {
-      ...profileData,
-      id: `user-${Date.now().toString().slice(-6)}`,
+  const createProfile = useCallback(async (profileData: Omit<OperatorProfile, 'id'> & { pin?: string }) => {
+    const id = uuid();
+    const pinHash = profileData.pin ? await hashPin(profileData.pin) : null;
+    const newProfile: OperatorProfile = {
+      id,
+      name: profileData.name,
+      role: profileData.role,
+      avatarColor: profileData.avatarColor || ROLE_AVATAR_COLORS[profileData.role],
+      hasPin: Boolean(pinHash),
     };
-    setProfiles((prev) => {
-      const updated = [...prev, newProfile];
-      try {
-        localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
-      } catch {
-        // Silencioso
+
+    try {
+      const ctx = await getCompanyContext();
+      if (ctx?.companyId) {
+        const db = await getDb();
+        await db.execute(
+          `INSERT INTO users (id, company_id, name, role, pin_hash, avatar_color, active)
+           VALUES (?, ?, ?, ?, ?, ?, 1)`,
+          [id, ctx.companyId, newProfile.name, newProfile.role, pinHash, newProfile.avatarColor]
+        );
       }
-      return updated;
-    });
+    } catch {
+      // Silencioso
+    }
+
+    if (pinHash) setPinHashes((prev) => ({ ...prev, [id]: pinHash }));
+    setProfiles((prev) => [...prev, newProfile]);
   }, []);
 
-  const updateProfile = useCallback((id: string, updates: Partial<Omit<UserProfile, 'id'>>) => {
-    setProfiles((prev) => {
-      const updated = prev.map((p) => (p.id === id ? { ...p, ...updates } : p));
-      try {
-        localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
-      } catch {
-        // Silencioso
+  const updateProfile = useCallback(async (id: string, updates: Partial<Omit<OperatorProfile, 'id'>> & { pin?: string }) => {
+    const hasNewPin = updates.pin !== undefined;
+    const newPinHash = updates.pin ? await hashPin(updates.pin) : null;
+
+    try {
+      const db = await getDb();
+      const fields: string[] = [];
+      const values: any[] = [];
+      if (updates.name !== undefined) { fields.push('name = ?'); values.push(updates.name); }
+      if (updates.role !== undefined) { fields.push('role = ?'); values.push(updates.role); }
+      if (updates.avatarColor !== undefined) { fields.push('avatar_color = ?'); values.push(updates.avatarColor); }
+      if (hasNewPin) { fields.push('pin_hash = ?'); values.push(newPinHash); }
+      if (fields.length > 0) {
+        values.push(id);
+        await db.execute(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`, values);
       }
-      return updated;
-    });
+    } catch {
+      // Silencioso
+    }
+
+    if (hasNewPin) {
+      setPinHashes((prev) => {
+        const copy = { ...prev };
+        if (newPinHash) copy[id] = newPinHash;
+        else delete copy[id];
+        return copy;
+      });
+    }
+
+    const cleanUpdates: Partial<OperatorProfile> = {
+      ...(updates.name !== undefined ? { name: updates.name } : {}),
+      ...(updates.role !== undefined ? { role: updates.role } : {}),
+      ...(updates.avatarColor !== undefined ? { avatarColor: updates.avatarColor } : {}),
+      ...(hasNewPin ? { hasPin: Boolean(newPinHash) } : {}),
+    };
+
+    setProfiles((prev) => prev.map((p) => (p.id === id ? { ...p, ...cleanUpdates } : p)));
     setCurrentUser((prev) => {
       if (prev.id !== id) return prev;
-      const next = { ...prev, ...updates };
+      const next = { ...prev, ...cleanUpdates };
       try {
         localStorage.setItem('stocktock_active_profile', JSON.stringify(next));
       } catch {
@@ -153,18 +251,19 @@ export function UserRoleProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const deleteProfile = useCallback((id: string): boolean => {
+  const deleteProfile = useCallback(async (id: string): Promise<boolean> => {
     if (profiles.length <= 1) return false;
     const updated = profiles.filter((p) => p.id !== id);
     if (updated.length === profiles.length) return false;
 
-    setProfiles(updated);
     try {
-      localStorage.setItem('stocktock_user_profiles', JSON.stringify(updated));
+      const db = await getDb();
+      await db.execute('UPDATE users SET active = 0 WHERE id = ?', [id]);
     } catch {
       // Silencioso
     }
 
+    setProfiles(updated);
     if (currentUser.id === id && updated[0]) {
       setCurrentUser(updated[0]);
       try {

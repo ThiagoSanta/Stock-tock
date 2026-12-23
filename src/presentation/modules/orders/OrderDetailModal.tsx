@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { X, CheckCircle2, Truck, XCircle, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { X, CheckCircle2, Truck, XCircle, AlertCircle, AlertTriangle } from 'lucide-react';
 import { Order } from '@/core/domain/orders/types';
+import { getDb, withTransaction } from '@/utils/db/database';
 
 interface OrderDetailModalProps {
   order: Order | null;
@@ -19,6 +20,50 @@ export function OrderDetailModal({
 }: OrderDetailModalProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [priceChanges, setPriceChanges] = useState<Array<{
+    itemId: string;
+    productName: string;
+    oldPrice: number;
+    newPrice: number;
+    qty: number;
+  }>>([]);
+  const [priceMode, setPriceMode] = useState<'KEEP' | 'UPDATE'>('KEEP');
+
+  useEffect(() => {
+    setPriceChanges([]);
+    setPriceMode('KEEP');
+    if (!order || (order.status !== 'BORRADOR' && order.status !== 'PRESUPUESTO') || order.items.length === 0) {
+      return;
+    }
+    (async () => {
+      try {
+        const db = await getDb();
+        const ids = Array.from(new Set(order.items.map((it) => it.productId)));
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = await db.select<{ id: string; sale_price: number }[]>(
+          `SELECT id, sale_price FROM products WHERE id IN (${placeholders})`,
+          ids
+        );
+        const priceMap = new Map((rows || []).map((r) => [r.id, Number(r.sale_price || 0)]));
+        const diffs: typeof priceChanges = [];
+        for (const it of order.items) {
+          const current = priceMap.get(it.productId);
+          if (current !== undefined && Math.abs(current - it.unitPrice) > 0.001) {
+            diffs.push({
+              itemId: it.id,
+              productName: it.productName,
+              oldPrice: it.unitPrice,
+              newPrice: current,
+              qty: it.quantityRequested,
+            });
+          }
+        }
+        setPriceChanges(diffs);
+      } catch {
+        // Silencioso
+      }
+    })();
+  }, [order]);
 
   if (!order) return null;
 
@@ -26,6 +71,22 @@ export function OrderDetailModal({
     setLoading(true);
     setError(null);
     try {
+      if (actionFn === onConfirm && priceChanges.length > 0 && priceMode === 'UPDATE') {
+        await withTransaction(async (db) => {
+          for (const ch of priceChanges) {
+            await db.execute(
+              'UPDATE order_items SET unit_price = ?, subtotal = ? WHERE id = ?',
+              [ch.newPrice, ch.newPrice * ch.qty, ch.itemId]
+            );
+          }
+          const sumRows = await db.select<{ total: number }[]>(
+            'SELECT COALESCE(SUM(subtotal), 0) as total FROM order_items WHERE order_id = ?',
+            [order.id]
+          );
+          const newTotal = Number(sumRows?.[0]?.total ?? order.totalAmount);
+          await db.execute('UPDATE orders SET total_amount = ? WHERE id = ?', [newTotal, order.id]);
+        });
+      }
       await actionFn(order.id);
       onClose();
     } catch (err: unknown) {
@@ -88,6 +149,49 @@ export function OrderDetailModal({
               </span>
             </div>
           </div>
+
+          {/* Aviso si hubo cambios de precio desde que se creó el pedido/remito en pausa */}
+          {priceChanges.length > 0 && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800/70 text-xs space-y-2">
+              <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                <div>
+                  <p className="font-bold">Se detectaron cambios de precio en productos de este pedido:</p>
+                  <ul className="list-disc pl-4 mt-1 font-mono text-[11px]">
+                    {priceChanges.map((ch) => (
+                      <li key={ch.itemId}>
+                        {ch.productName}: ${ch.oldPrice.toLocaleString('es-AR')} → ${ch.newPrice.toLocaleString('es-AR')}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPriceMode('UPDATE')}
+                  className={`h-7 px-2.5 rounded border text-[11px] font-bold cursor-pointer ${
+                    priceMode === 'UPDATE'
+                      ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-400 dark:text-zinc-950'
+                      : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700'
+                  }`}
+                >
+                  Cobrar con precio nuevo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPriceMode('KEEP')}
+                  className={`h-7 px-2.5 rounded border text-[11px] font-bold cursor-pointer ${
+                    priceMode === 'KEEP'
+                      ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-400 dark:text-zinc-950'
+                      : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700'
+                  }`}
+                >
+                  Mantener precio original
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Items Table */}
           <div className="space-y-1.5">

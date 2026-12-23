@@ -18,6 +18,8 @@ import {
 import { SaleWithDetails } from '@/core/application/ports/ISaleRepository';
 import { getDb, uuid } from '@/utils/db/database';
 import { CashShift } from './CashShiftOpenModal';
+import { AuditService } from '@/core/application/services/AuditService';
+import { useUserRole } from '@/utils/security/UserRoleContext';
 
 interface CashShiftModalProps {
   isOpen: boolean;
@@ -45,6 +47,7 @@ export function CashShiftModal({
     return `${y}-${m}-${day}`;
   };
 
+  const { currentUser } = useUserRole();
   const todayStr = formatLocalDate();
   const [selectedDate, setSelectedDate] = useState(todayStr);
   const [initialCashInput, setInitialCashInput] = useState<string>(
@@ -54,6 +57,9 @@ export function CashShiftModal({
   const [closingNotes, setClosingNotes] = useState('');
   const [closingShift, setClosingShift] = useState(false);
   const [shiftClosedSuccess, setShiftClosedSuccess] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const [shiftSales, setShiftSales] = useState<SaleWithDetails[] | null>(null);
+  const [cashReturnsTotal, setCashReturnsTotal] = useState<number>(0);
 
   // Movimientos de tesorería del día
   const [cashMovements, setCashMovements] = useState<
@@ -82,7 +88,7 @@ export function CashShiftModal({
     }
   }, [activeShift]);
 
-  // Cargar movimientos manuales y cobranzas en efectivo del día
+  // Cargar movimientos manuales, cobranzas, devoluciones y ventas del turno o día
   useEffect(() => {
     if (!isOpen || !companyId) return;
 
@@ -92,19 +98,28 @@ export function CashShiftModal({
         const db = await getDb();
 
         // 1. Egresos e ingresos manuales
-        const movs = await db.select<any[]>(
-          `SELECT id, movement_type, type, category, amount, description, concept, responsible_name, created_at
-           FROM cash_movements WHERE company_id = ?`,
-          [companyId]
-        );
+        const movs = activeShift
+          ? await db.select<any[]>(
+              `SELECT id, movement_type, type, category, amount, description, concept, responsible_name, created_at, cash_shift_id
+               FROM cash_movements
+               WHERE company_id = ? AND (cash_shift_id = ? OR (cash_shift_id IS NULL AND created_at >= ?))`,
+              [companyId, activeShift.id, activeShift.openedAt]
+            )
+          : await db.select<any[]>(
+              `SELECT id, movement_type, type, category, amount, description, concept, responsible_name, created_at
+               FROM cash_movements WHERE company_id = ?`,
+              [companyId]
+            );
 
-        const filteredMovs = (movs || []).filter((m: any) => {
-          try {
-            return formatLocalDate(new Date(m.created_at)) === selectedDate;
-          } catch {
-            return String(m.created_at || '').slice(0, 10) === selectedDate;
-          }
-        });
+        const filteredMovs = activeShift
+          ? movs || []
+          : (movs || []).filter((m: any) => {
+              try {
+                return formatLocalDate(new Date(m.created_at)) === selectedDate;
+              } catch {
+                return String(m.created_at || '').slice(0, 10) === selectedDate;
+              }
+            });
 
         // 2. Cobranzas en efectivo de clientes
         const pays = await db.select<any[]>(
@@ -114,6 +129,9 @@ export function CashShiftModal({
         );
 
         const filteredPays = (pays || []).filter((p: any) => {
+          if (activeShift) {
+            return String(p.created_at || '') >= activeShift.openedAt;
+          }
           try {
             return formatLocalDate(new Date(p.created_at)) === selectedDate;
           } catch {
@@ -121,7 +139,49 @@ export function CashShiftModal({
           }
         });
 
+        // 3. Devoluciones en efectivo
+        const returnsRows = activeShift
+          ? await db.select<any[]>(
+              `SELECT id, total_refund, refund_method, created_at
+               FROM sale_returns
+               WHERE company_id = ? AND (cash_shift_id = ? OR (cash_shift_id IS NULL AND created_at >= ?))`,
+              [companyId, activeShift.id, activeShift.openedAt]
+            )
+          : await db.select<any[]>(
+              `SELECT id, total_refund, refund_method, created_at
+               FROM sale_returns WHERE company_id = ?`,
+              [companyId]
+            );
+
+        const filteredReturns = activeShift
+          ? returnsRows || []
+          : (returnsRows || []).filter((r: any) => {
+              try {
+                return formatLocalDate(new Date(r.created_at)) === selectedDate;
+              } catch {
+                return String(r.created_at || '').slice(0, 10) === selectedDate;
+              }
+            });
+
+        const cashRet = filteredReturns
+          .filter((r: any) => (r.refund_method || 'EFECTIVO') === 'EFECTIVO')
+          .reduce((acc: number, r: any) => acc + Number(r.total_refund || 0), 0);
+
+        // 4. Si hay turno abierto, filtrar ventas por cash_shift_id o desde openedAt
+        let scopedSales: SaleWithDetails[] | null = null;
+        if (activeShift) {
+          const shiftSaleRows = await db.select<{ id: string }[]>(
+            `SELECT id FROM sales
+             WHERE company_id = ? AND (cash_shift_id = ? OR (cash_shift_id IS NULL AND created_at >= ?))`,
+            [companyId, activeShift.id, activeShift.openedAt]
+          );
+          const idSet = new Set((shiftSaleRows || []).map((r) => r.id));
+          scopedSales = sales.filter((s) => idSet.has(s.id));
+        }
+
         if (isMounted) {
+          setCashReturnsTotal(cashRet);
+          setShiftSales(scopedSales);
           setCashMovements(
             filteredMovs.map((m: any) => ({
               id: m.id,
@@ -149,18 +209,21 @@ export function CashShiftModal({
     return () => {
       isMounted = false;
     };
-  }, [isOpen, companyId, selectedDate]);
+  }, [isOpen, companyId, selectedDate, activeShift, sales]);
 
   if (!isOpen) return null;
 
-  // Filtrar ventas del día seleccionado comparando fecha local
-  const dailySales = sales.filter((s) => {
-    try {
-      return formatLocalDate(new Date(s.createdAt)) === selectedDate;
-    } catch {
-      return s.createdAt.slice(0, 10) === selectedDate;
-    }
-  });
+  // Ventas del turno activo (si está abierto) o del día seleccionado
+  const dailySales =
+    activeShift && shiftSales !== null
+      ? shiftSales
+      : sales.filter((s) => {
+          try {
+            return formatLocalDate(new Date(s.createdAt)) === selectedDate;
+          } catch {
+            return s.createdAt.slice(0, 10) === selectedDate;
+          }
+        });
 
   // Totales por medio de pago de ventas de mostrador
   const cashSalesTotal = dailySales
@@ -192,11 +255,11 @@ export function CashShiftModal({
 
   const cashPaymentsTotal = cashPayments.reduce((acc, p) => acc + p.amount, 0);
 
-  const numInitialCash = parseFloat(initialCashInput) || 0;
+  const numInitialCash = activeShift ? activeShift.initialCash : (parseFloat(initialCashInput) || 0);
 
-  // Efectivo teórico en cajón = Fondo + Ventas Efectivo + Cobranzas Efectivo + Aportes - Gastos
+  // Efectivo teórico en cajón = Fondo + Ventas Efectivo + Cobranzas Efectivo + Aportes - Gastos - Devoluciones Efectivo
   const expectedCashInDrawer =
-    numInitialCash + cashSalesTotal + cashPaymentsTotal + manualIncomes - manualExpenses;
+    numInitialCash + cashSalesTotal + cashPaymentsTotal + manualIncomes - manualExpenses - cashReturnsTotal;
 
   const numCountedCash = parseFloat(countedCash) || 0;
   const cashDifference = countedCash !== '' ? numCountedCash - expectedCashInDrawer : 0;
@@ -208,6 +271,7 @@ export function CashShiftModal({
   // Confirmar y asentar cierre formal en la base de datos
   const handleConfirmCloseShift = async () => {
     setClosingShift(true);
+    setCloseError(null);
     try {
       const db = await getDb();
       const closedAt = new Date().toISOString();
@@ -247,10 +311,11 @@ export function CashShiftModal({
              (id, company_id, shift_type, cashier_name, initial_cash, opening_balance,
               counted_cash, counted_balance, expected_cash, expected_balance, cash_difference,
               status, notes, opened_at, closed_at)
-           VALUES (?, ?, 'TURNO_UNICO', 'Caja Mostrador', ?, ?, ?, ?, ?, ?, ?, 'CERRADO', ?, ?, ?)`,
+           VALUES (?, ?, 'TURNO_UNICO', ?, ?, ?, ?, ?, ?, ?, ?, 'CERRADO', ?, ?, ?)`,
           [
             uuid(),
             companyId,
+            currentUser.name,
             numInitialCash,
             numInitialCash,
             numCountedCash,
@@ -265,11 +330,21 @@ export function CashShiftModal({
         );
       }
 
+      AuditService.logAction({
+        companyId,
+        userName: currentUser.name,
+        userRole: currentUser.role,
+        module: 'CAJA',
+        action: 'CIERRE_TURNO_CAJA',
+        entityId: activeShift?.id,
+        details: `Esperado: $${expectedCashInDrawer.toFixed(2)}, Contado: $${numCountedCash.toFixed(2)}, Diferencia: $${cashDifference.toFixed(2)}`,
+      }).catch(() => {});
+
       setShiftClosedSuccess(true);
       if (onShiftClosed) onShiftClosed();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error al asentar arqueo de caja:', err);
-      alert('Error guardando el arqueo de caja.');
+      setCloseError(err?.message || 'Error guardando el arqueo de caja.');
     } finally {
       setClosingShift(false);
     }
@@ -439,8 +514,9 @@ export function CashShiftModal({
                   <input
                     type="number"
                     value={initialCashInput}
+                    readOnly={Boolean(activeShift)}
                     onChange={(e) => setInitialCashInput(e.target.value)}
-                    className="w-full font-mono font-bold text-zinc-900 dark:text-zinc-100 bg-transparent border-0 p-0 text-sm focus:outline-none"
+                    className="w-full font-mono font-bold text-zinc-900 dark:text-zinc-100 bg-transparent border-0 p-0 text-sm focus:outline-none read-only:opacity-80"
                   />
                 </div>
               </div>
@@ -467,12 +543,14 @@ export function CashShiftModal({
 
               <div className="p-2.5 rounded-lg bg-rose-50/70 border border-rose-200 dark:border-rose-800/70">
                 <span className="text-[10px] text-rose-800 dark:text-rose-300 font-bold uppercase block mb-0.5">
-                  (-) Egresos / Gastos
+                  (-) Egresos / Devol.
                 </span>
                 <span className="font-mono font-bold text-sm text-rose-800 dark:text-rose-300">
-                  -${manualExpenses.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
+                  -${(manualExpenses + cashReturnsTotal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                 </span>
-                <p className="text-[9px] text-rose-800 dark:text-rose-300">{cashMovements.filter((m) => m.movement_type === 'EGRESO').length} comprobantes</p>
+                <p className="text-[9px] text-rose-800 dark:text-rose-300">
+                  {cashMovements.filter((m) => m.movement_type === 'EGRESO').length} gastos · dev. ${cashReturnsTotal.toLocaleString('es-AR')}
+                </p>
               </div>
             </div>
 
@@ -603,7 +681,13 @@ export function CashShiftModal({
         </div>
 
         {/* Footer con Botón de Cierre Formal */}
-        <div className="p-3 bg-zinc-50 dark:bg-zinc-950 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between print:hidden">
+        <div className="p-3 bg-zinc-50 dark:bg-zinc-950 border-t border-zinc-200 dark:border-zinc-800 space-y-2 print:hidden">
+          {closeError && (
+            <div className="p-2 rounded bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-800 dark:text-rose-300">
+              {closeError}
+            </div>
+          )}
+          <div className="flex items-center justify-between">
           {shiftClosedSuccess ? (
             <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
               <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -637,6 +721,7 @@ export function CashShiftModal({
               <span>{shiftClosedSuccess ? 'Cierre Guardado' : 'Asentar Cierre de Turno'}</span>
             </button>
           </div>
+        </div>
         </div>
       </div>
     </div>

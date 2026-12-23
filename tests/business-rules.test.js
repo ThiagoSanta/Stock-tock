@@ -228,7 +228,7 @@ test('Punto 6: Matriz de permisos de seguridad y roles', () => {
     WAREHOUSE: {
       canViewFinancials: false, // Encargado depósito NO ve números financieros
       canEditPrices: false,
-      canAccessPurchases: false,
+      canAccessPurchases: true, // Recibe mercadería física
       canMakeSales: false,      // No cobra ventas
       canManageInventory: true, // Gestiona stock y remitos
       canManageUsers: false,
@@ -241,6 +241,7 @@ test('Punto 6: Matriz de permisos de seguridad y roles', () => {
   assert.equal(ROLE_PERMISSIONS.CASHIER.canAccessPurchases, false);
   assert.equal(ROLE_PERMISSIONS.WAREHOUSE.canMakeSales, false);
   assert.equal(ROLE_PERMISSIONS.WAREHOUSE.canViewFinancials, false);
+  assert.equal(ROLE_PERMISSIONS.WAREHOUSE.canAccessPurchases, true);
   assert.equal(ROLE_PERMISSIONS.ADMIN.canManageUsers, true);
   assert.equal(ROLE_PERMISSIONS.ADMIN.canViewFinancials, true);
 });
@@ -255,4 +256,20 @@ test('Punto 7: Alternador de tema visual (ThemeContext)', () => {
   assert.equal(theme, 'dark');
   toggle();
   assert.equal(theme, 'light');
+});
+
+test('Tickets en pausa: Detección de cambio de precios y alerta de descuento >= 50%', () => {
+  const pausedItem = { productId: 'p1', name: 'Taladro', lockedUnitPrice: 10000, quantity: 1 };
+  const catalogPriceSame = 10000;
+  const catalogPriceRaised = 12500;
+
+  assert.equal(Math.abs(catalogPriceSame - pausedItem.lockedUnitPrice) > 0.001, false);
+  assert.equal(Math.abs(catalogPriceRaised - pausedItem.lockedUnitPrice) > 0.001, true);
+
+  const shouldWarnDiscount = (subtotal, discountAmt) =>
+    subtotal > 0 && discountAmt < 0 && (Math.abs(discountAmt) / subtotal) * 100 >= 50;
+
+  assert.equal(shouldWarnDiscount(10000, -2000), false); // 20% -> sin alerta
+  assert.equal(shouldWarnDiscount(10000, -5000), true);  // 50% -> alerta
+  assert.equal(shouldWarnDiscount(10000, -8000), true);  // 80% -> alerta
 });
